@@ -25,7 +25,8 @@ That's the whole setup — there's no data to download by hand.
 
 ## Where the data comes from
 
-Four parquet game-log files per league are pulled from the Hugging Face dataset
+Four parquet game-log files per league, plus the NBA's award voting, are
+pulled from the Hugging Face dataset
 [BBuckz/basketball-encyclopedia](https://huggingface.co/datasets/BBuckz/basketball-encyclopedia),
 from its `nba/` and `wnba/` folders (same schema, `wnba_` prefix):
 
@@ -35,6 +36,21 @@ from its `nba/` and `wnba/` folders (same schema, `wnba_` prefix):
 | `playoffs`      | `nba_playoffs_gamelogs.parquet`      |
 | `team_regular`  | `nba_team_gamelogs.parquet`          |
 | `team_playoffs` | `nba_team_playoffs_gamelogs.parquet` |
+| `awards`        | `nba_award_voting.parquet` (NBA only — `config.LEAGUE_ONLY`) |
+| `players`       | `nba_players.parquet` (NBA only): birthdate, height, weight, listed position |
+| `player_positions` | `nba_player_positions.parquet` (NBA only): position each season, % of minutes at each position from 1996-97 |
+
+A file sitting in the project root is **staged**: it's read instead of the
+Hub's copy, so a new file can be used in the app before it's pushed. That's
+its dataset name, or for the award voting, `award_voting.parquet`
+(`config.STAGED_NAMES`). Remove it after uploading, or the app keeps reading
+the local one. `scripts/check_award_voting.py` checks the award file against
+the game logs and its own arithmetic before it goes up (see "Awards" below):
+
+```bash
+python scripts/check_award_voting.py
+hf upload BBuckz/basketball-encyclopedia award_voting.parquet nba/nba_award_voting.parquet --repo-type dataset
+```
 
 Each file is downloaded on **first use** and then served from the local
 Hugging Face cache (`~/.cache/huggingface`, or wherever `HF_HOME` points),
@@ -47,6 +63,25 @@ I/O at all.
 
 To publish new data, push it to the dataset repo; clients pick it up on
 their next cold start. Nothing in this project needs to change.
+
+The two player files are built from Basketball-Reference by
+`scripts/build_player_bio.py`, which writes them staged into the project
+root and prints a report of anything that didn't line up. It only requests
+pages per letter or per season (about 100 in all, one every 4 seconds), and
+caches each page in `~/.cache/nba_compare/bbref`, so a rerun fetches
+nothing new. `--refresh` re-fetches the season in progress:
+
+```bash
+python scripts/build_player_bio.py --refresh
+hf upload BBuckz/basketball-encyclopedia nba_players.parquet nba/nba_players.parquet --repo-type dataset
+hf upload BBuckz/basketball-encyclopedia nba_player_positions.parquet nba/nba_player_positions.parquet --repo-type dataset
+```
+
+BBRef's player IDs (`jamesle01`) are matched to the game logs' `PLAYER_ID`
+through Wikidata, which records both for nearly every player. Anyone it
+doesn't link, usually a current rookie, is matched on name plus seasons
+played. `MANUAL_IDS` and `MANUAL_BIO` in the script cover the rest, each
+with its source.
 
 ### NBA, WNBA, or both
 
@@ -83,6 +118,45 @@ export NBA_COMPARE_HF_REVISION=main
 The override folder is expected to use the same filenames the Hub repo does.
 `HF_TOKEN` and `HF_HOME` are read by `huggingface_hub` itself; a token is
 only needed if the dataset is ever made private.
+
+### The season in progress: importing play-by-play
+
+The dataset only changes when it's pushed, so the season being played
+isn't in it. The **Import play-by-play** sidebar section adds those games
+from the NBA Encyclopedia's flattened play-by-play (`process_pbp.py`'s
+`pbp_<season>.csv`, one row per action with the ten players on court in
+`HOME_1`..`HOME_5` / `AWAY_1`..`AWAY_5`). Upload the file and press
+**Import games**; every view then has the new games: the season appears in
+the season sliders and the league table, and league averages, percentiles,
+standings and Win Shares are computed with it.
+
+[`pbp_import.py`](nba_compare/pbp_import.py) builds each game's box score
+from the actions, in the dataset's own schema: counting stats from the
+plays, minutes and plus-minus from the lineup columns, team lines from the
+player lines plus team turnovers (team rebounds stay out, as in the team
+logs). The counting rules are `process_pbp.py`'s. Checked against the
+official box scores of the first 248 games of 2026-27, every player line
+matches except 5 stats in scorer corrections (the same 5 `process_pbp.py`
+reports), plus-minus matches in every line, and minutes are within a second.
+
+- **Kept between runs**: imports are saved to `imported/` in the project
+  root (git-ignored) and loaded on every start. Re-importing merges: a game
+  in both replaces the saved one, so uploading the whole season file each
+  day refreshes it, and a file of one night's games adds them.
+  **Remove imported games** deletes them all.
+- **The dataset wins**: a game the dataset has is always read from it, and
+  the imported copy is ignored. Once a season is pushed, its official box
+  scores take over without anything to remove.
+- **Names**: a player already in the dataset keeps their dataset name. The
+  feed only carries initials, so a player new this season, like a rookie,
+  shows as "A. Dybantsa" until the season is pushed.
+- **Which games**: the league and season type come from the `GAME_ID`.
+  Regular season and playoff games are imported, NBA and WNBA alike.
+  Preseason, All-Star, play-in and NBA Cup final games have no file in the
+  dataset, so they're skipped, and the import says how many were.
+- **Size**: a full season runs about 260 MB as CSV, so
+  `.streamlit/config.toml` raises Streamlit's upload limit to 1 GB. A
+  gzipped CSV (`.csv.gz`, about 1/8 the size) or a parquet copy also works.
 
 ## Interactive UI
 
@@ -139,6 +213,9 @@ streamlit run app.py
   formulas and saved presets as a code (or file) you can paste back in
   later, in a different session, after the app's code has changed. See
   "Save / Load" below for why this is safe against future edits.
+- **Import play-by-play**: sidebar section to add the season in progress,
+  which the dataset doesn't have yet, from a play-by-play file. See "The
+  season in progress" above.
 - **Playoff series breakdown**: expander below the tables with two views —
   **Round-by-round comparison** (rows=stats, columns=spans, best value
   highlighted — same visual style as the main box score table, one
@@ -191,11 +268,17 @@ nba_compare/                        <- project root, cd here to work
     │   ├── league.py                league table: every player's row, priced per stat family
     │   ├── session_config.py        save/load format for app setups
     │   ├── players.py               player search helper for the UI
-    │   ├── accolades.py             awards data model -- groundwork, not in the app yet
+    │   ├── awards.py                award voting lookups (MVP, ROY, Finals MVP, ...)
+    │   ├── pbp_import.py            game logs built from play-by-play (season in progress)
     │   ├── viz.py                   Plotly charts (library-level, see below)
     │   └── config.py                where the parquet files come from, per league
     ├── app.py                       Streamlit UI, run this
+    ├── .streamlit/config.toml       raises the upload limit for play-by-play files
+    ├── imported/                    play-by-play imports (made by the app, git-ignored)
     ├── smoke_test.py                quick end-to-end check
+    ├── scripts/
+    │   ├── check_award_voting.py    checks the award file before it goes up
+    │   └── build_player_bio.py      builds the player bio + position files from Basketball-Reference
     ├── requirements.txt
     └── README.md
 ```
@@ -319,6 +402,13 @@ aggregates — see "Playoff depth & series" below for how these are derived)
 **League percentiles** — PTS/TRB/AST/STL/BLK/TOV/FG%/3P%/FT%/eFG%/TS% %ile
 (see "League percentiles" below)
 
+**Awards** — for each voted award (MVP, ROY, DPOY, 6MOY, MIP, Clutch POY):
+the count won plus Shares, 1st Shares and Best Finish (e.g. MVP, MVP Shares,
+MVP 1st Shares, MVP Best Finish); Finals MVP, Conf Finals MVP, Cup MVP; for
+each team selection (All-NBA, All-Defense, All-Rookie): the count plus 1st
+and Shares (e.g. All-NBA, All-NBA 1st, All-NBA Shares) (NBA only; see
+"Awards" below)
+
 Presets add more rows on top of these — /36, /75, totals, AST%, TRB%, GmSc
 and so on — as formulas rather than built-ins; see "Stat presets" below.
 
@@ -412,7 +502,7 @@ and 2003; since no team plays a turnover-free game, those zeros are treated
 as missing and rebuilt like the NBA's gaps. The WNBA team logs also carry
 team minutes of `0` for 1997–2003 (scrambled through 2004); those are
 replaced by the players' summed minutes where they add up to a full game —
-see `data._repair_team_lines`. Without that, USG%, per-100 and pace would
+see `data._repair_team_minutes` and `data._blank_unrecorded_team_zeros`. Without that, USG%, per-100 and pace would
 divide by zero for the league's first seasons.
 
 Anything resting on a rebuilt line gets a footnote number next to it in the
@@ -601,6 +691,86 @@ player each season, not just the stats already summable straight from
 player game logs — a real efficiency step up from what's here now. Ask if
 you want that built.
 
+### Awards
+
+Awards come from the award voting file (see "Where the data comes from"),
+each from its first season: All-NBA 1946-47, Rookie of the Year 1947-48,
+MVP 1955-56, All-Rookie 1962-63, All-Defensive
+and Finals MVP 1968-69, Defensive Player and Sixth Man 1982-83, Most
+Improved 1985-86, the East/West conference finals MVPs 2021-22, Clutch
+Player 2022-23 and the NBA Cup MVP 2023-24. Coach of the Year is in the file
+too, but isn't a player stat.
+
+**Season-level, in both tables.** Awards aren't computed from games; a
+column gets the awards of every season its games cover. That holds in the
+**playoff** table too, though the MVP is voted on the regular season — the
+point is seeing an MVP season beside the playoff run that followed it (a
+league table of playoff series, sorted by MVP Shares, puts the unanimous
+2015-16 MVP's Finals loss right at the top). A game filter or head-to-head
+that leaves no games in a season drops that season's awards; a duo's are
+both players' added together.
+
+**What the rows mean.**
+- **MVP / ROY / DPOY / 6MOY / MIP / Clutch POY / Finals MVP / Conf Finals MVP
+  / Cup MVP** — times won. **All-NBA / All-Defense / All-Rookie** — times
+  selected to any team (the file's `team_selected`; vote-getters who missed
+  every team don't count); **… 1st** — 1st-team selections.
+- **Shares** (voted awards and team selections) — points won ÷ the most
+  anyone could have won that year (the file's `points_max`), summed over the
+  seasons: Basketball-Reference's award share. A unanimous MVP is 1.000.
+- **1st Shares** (voted awards) — first-place votes ÷ ballots cast that
+  year, summed the same way: a season where every voter put him first is
+  1.000. Ballots are the vote's first-place votes added up, since each
+  ballot names one player first.
+- **Why shares and not points or votes.** Neither raw number compares across
+  years. The MVP has been a one-name vote, 5-3-1, 3-2-1 and (from 1980-81)
+  10-7-5-3-1, with anywhere from 69 to 247 voters; All-NBA points ran on
+  scales from 0–1 (1961-62) to 18,000 (1974-75) to 645 today. So the raw
+  points and vote counts stay in the file, but the stats are shares.
+- **Best Finish** — best place in the voting (the file's `rank`; lower is
+  better), blank if the player never got a vote.
+- All-NBA voting totals aren't on record for 1950-51 and 1952-53 through
+  1960-61, nor All-Rookie for 1963-64, so those seasons add selections but
+  no Shares.
+
+**Blank vs. zero.** An award shows — when none of the column's seasons fall
+in its history (Jordan has no Cup MVP to win), and Shares show — for a
+vote with no ballot totals on record (most ROY votes before 1963-64). A
+WNBA column's awards are all —.
+
+**Checking the file.** `scripts/check_award_voting.py` reports, without
+changing anything: player rows whose ID didn't play that season for that
+team (a Finals MVP: that postseason), rookie awards outside a player's first
+season, points that don't add up from the ballot breakdown, `points_max`
+that isn't ballots × first-place points, ranks that don't follow points,
+shares over 1, and `KNOWN_ERRORS` — values found wrong against
+Basketball-Reference that are still in the file (Joe Johnson's 2002
+All-Rookie 2nd team: he tied Vladimir Radmanovic for the last spot and both
+made it).
+
+### Age, size & position
+
+NBA only, from the two player files (see "Where the data comes from"). A
+WNBA row shows them blank.
+
+| Row | Means |
+|---|---|
+| Age | average exact age on game day over the row's games, so a single season reads about half a year past its season age |
+| Height, Weight | listed height (inches) and weight (pounds), one value per career |
+| PG%, SG%, SF%, PF%, C% | share of minutes at each position, weighted by minutes over the row's games |
+
+The position shares are Basketball-Reference's play-by-play estimates.
+They depend on knowing who was on the floor, which the NBA has only from
+1996-97, so a row reaching earlier counts only its games since then (the
+footnote says how many). A row entirely before then shows them blank.
+Nothing earlier is guessed at. A duo gets its two players' averages. None
+of these rows is ever highlighted, since being older or taller isn't doing
+better.
+
+Before 1996-97, all there is is a single listed position per season. The
+league table shows it in its **Pos** column (for a row over several
+seasons, the career listing, e.g. "G-F"). It's patchy before 1951-52.
+
 ## Duo mode
 
 Each row in the app is either a **Player** span or a **Duo** span. A Duo
@@ -665,8 +835,65 @@ rank column there would stay attached to its rows instead of renumbering.
   stands on its own, so it sorts, filters and ranks like any other row. In
   a series row %ile is blank (it ranks whole seasons), and Win Shares and
   the series stats count only that series' games.
-- **Gold rows won the title**: a player-season of a champion, or a series in
-  a title run (a Player row only when the table is a single season). "Won"
+- **Game** rows are single games: one row per game a player played, with
+  its Date, Opp (`@ BOS` / `vs BOS`) and Result (`W 112-104`), for finding
+  the best games of a season. A season is ~26,000 player-games, far too
+  many to compute every column for, so a game table loads only the **top**
+  50–1,000 by the stat column it's sorted on and never computes the rest.
+  **Clicking a stat's header loads that stat's best games** (a second click,
+  its lowest — or for a lower-is-better stat like TOV, fewest first, then
+  most); clicking Player, Date, ... just re-orders the games already
+  loaded. Ranking by a box score stat — or a formula built from them, like
+  Game Score — values every game in one vectorized pass, about half a
+  second a season; anything else (USG%, team ratings, Win Shares) has to be
+  computed for every game first, so when that would be slow the table keeps
+  its current games and offers a **Rank by …** button. **Find player** and
+  **Teams** narrow the games *before* the cut, so a search shows that
+  player's best games rather than their share of the league's top 100, and
+  **Min MIN** is that game's minutes. %ile, consistency and series columns
+  are blank for a single game.
+- **Stat conditions** keep only the rows whose own numbers pass — PTS/G ≥
+  25, MVP Shares > 0, TS% ≥ .600, any stat or custom formula, with ≥, >, ≤
+  or < — so the other columns can be sorted among just those players. Each
+  is judged on the value the table shows, so a blank (not recorded, or under
+  the minimums) never passes, and each condition's stat joins the table as
+  a column. They also make tables *faster*: the quick conditions (box score,
+  awards, ...) are checked on every row first, a slow one (Win Shares, ...)
+  only on the rows they leave, and every other column only for the rows
+  meeting them all — PPG ≥ 20 and OWS ≥ 8 over ten seasons computes Win
+  Shares for a few hundred player-seasons, not 4,700. A slow condition with
+  too many rows to check waits for an **Apply** click. For game rows the
+  conditions decide which games compete for the top spots.
+  - **Each game**: a switch on each condition that judges every *game*
+    instead of the row. `PTS/G ≥ 25` with it on keeps only the games the
+    player scored 25+ in, and every column, PTS/G included, is then built
+    from just those, the way a game filter narrows games. So the table reads
+    as "these players, in their 25-point games". It's applied with the game
+    filter, before the row minimums. `Min GP 10` then means ten such games,
+    and %ile rows go blank as under any game filter.
+    - It works for anything a single game has a value for: every box score
+      stat, any formula built only from them (`PTS/G + TRB/G + AST/G ≥ 40`),
+      and age, size and position.
+    - Stats that only exist over many games (Win Shares, percentiles,
+      awards, playoff series, team ratings and usage) can't use it; the
+      switch is greyed out for them.
+    - It's on by default for Age, Height, Weight and the position %s. A
+      row's Age is an average, so judging the row would let `Age ≥ 35`
+      keep a whole ten-year span that merely averages 35.
+    - Each-game and row conditions combine: the each-game ones pick the
+      games, then the others judge rows built from those games. So
+      `PTS/G ≥ 25 (each game)` plus `TS% ≥ .600` means shooting .600 over
+      their 25-point games.
+    - It's hidden for game rows, where every row is already one game.
+    - Cost: a box score condition values every game, about half a second
+      per season (the same pass the game rows use to rank). An age or
+      position condition alone is much quicker.
+- **Pos** next to the player is Basketball-Reference's position for the
+  row's season, or the career listing for a row over several seasons (see
+  "Age, size & position").
+- **Gold rows won the title**: a player-season of a champion, a series in a
+  title run, or a game for that season's champion (a Player row only when
+  the table is a single season). "Won"
   is the same as the Championships stat: appearing in the champion's
   postseason.
 - **Regular season or playoffs**, one at a time. Playoff series rows
@@ -709,7 +936,7 @@ about 4,800, and in round numbers:
 
 | family | one season | ten seasons, row per season |
 |---|---|---|
-| box score, shooting, usage, per 100, relative shooting, league averages, percentiles | under 0.5 s each | 1–4 s each |
+| box score, shooting, usage, per 100, relative shooting, league averages, percentiles, awards | under 0.5 s each | 1–4 s each |
 | ⏱ team ratings, team/opp box, consistency, Win Shares | 0.8–1.5 s each | 8–15 s each |
 | ⏱ playoff series (playoffs only, ~230 rows a season) | under 1 s | about 6 s |
 
@@ -774,11 +1001,20 @@ A game counts only if it passes **every** part of the filter:
   | Rest days | full days off since the row's team's previous game — 0 is a back-to-back; a season opener has none (a playoff opener counts from the end of the regular season) |
   | Series game #, Series lead | *playoffs only*: which game of the series, and the row's team's series wins minus losses before it (< 0 trailing). Regular-season games ignore these conditions rather than failing them |
   | Team PTS, Opp PTS | points scored by each side |
+  | Age | *NBA only*: exact age on game day, in years (`Age < 25` is every game before the 25th birthday) |
+  | Height, Weight | *NBA only*: listed height in inches (6-10 is 82) and weight in pounds |
+  | PG%, SG%, SF%, PF%, C% | *NBA only*: % of the player's minutes at that position that season with that team (Basketball-Reference's estimate). Only from 1996-97: an earlier game fails, so `C% ≥ 50` keeps no Wilt games |
+
+  Age, size and position fields are each player's own, so a duo must
+  **each** meet them, like MIN.
 
 - **Season qualifiers**: keep or drop *whole seasons*, using availability
   and role only. The fields are **GP**, **GP%** (games played as a % of that
   season's schedule: 82 in most NBA years, 66 in 2011-12, 34–44 in the
-  WNBA) and **MIN/G**. Quick-adds: healthy seasons (GP% ≥ 60), starter
+  WNBA), **MIN/G** and **Age** (NBA only). Age here is the season age:
+  whole years on February 1, Basketball-Reference's convention. So
+  `Age ≤ 24` keeps whole seasons instead of splitting one at a birthday
+  the way the Age game condition does. Quick-adds: healthy seasons (GP% ≥ 60), starter
   minutes (30+ MIN/G), bench minutes (≤ 20 MIN/G).
   - **Judged on the full regular season**, before any game condition. So
     "close games only" can't knock a season out for being under the GP
@@ -794,6 +1030,18 @@ A game counts only if it passes **every** part of the filter:
     what they rank.
   - **There are no production cutoffs (PTS/G ≥ 25 and the like) on
     purpose.** They would guarantee the very rows being compared.
+- **Same ages only** (comparison table only): keeps every row to the season
+  ages all the rows cover, from the oldest of their youngest seasons to the
+  youngest of their oldest. Luka's career next to LeBron's and Jordan's
+  keeps each player's age-21 to age-27 seasons. It's applied after the
+  season qualifiers, and the caption shows the ages kept.
+  - It works by season age, so seasons stay whole and %ile rows still apply.
+  - A season missing inside the window (lost to injury, say) is simply
+    absent; nothing is padded.
+  - A duo's age is its two players' average.
+  - A row without birthdates (any WNBA row) keeps no seasons.
+  - It's ignored for a head-to-head pair, whose rows are already the same
+    games.
 - **Location** (Home / Away), **Result** (W / L), **Game length**
   (Regulation / Overtime — read from team minutes, which the NBA logs
   don't reliably have before 1963-64, so those games pass neither).

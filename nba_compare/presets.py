@@ -148,8 +148,12 @@ _PRESET_STATS: dict[str, list[str]] = {
         "Team Pace", "Team PTS/G", "Opp PTS/G", "+/-", "MIN%", "Avg Seed (approx)",
     ],
     "Playoff resume": [
-        "GP", "Championships", "Finals Apps", "Series W", "Series L",
+        "GP", "Championships", "Finals MVP", "Finals Apps", "Series W", "Series L",
         "Best Round Reached", "Playoff Seasons", "Series Missed (Injury)",
+    ],
+    "Awards": [
+        "GP", "MVP", "MVP Shares", "MVP Best Finish", "All-NBA", "All-NBA 1st",
+        "DPOY", "All-Defense", "ROY", "6MOY", "MIP", "Finals MVP", "Championships",
     ],
     "Consistency": (
         [label for label in STAT_DEFS if "Floor (P10)" in label]

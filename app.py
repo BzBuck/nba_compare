@@ -12,17 +12,17 @@ import dataclasses
 import uuid
 import streamlit as st
 from streamlit_sortables import sort_items
-from st_aggrid import AgGrid, JsCode
+from st_aggrid import AgGrid, DataReturnMode, JsCode
 
 import pandas as pd
 
 from nba_compare import PlayerSpan, DuoSpan, NBADataStore, compare_spans
-from nba_compare import config as data_config
+from nba_compare import config as data_config, pbp_import
 from nba_compare.models import season_str
 from nba_compare.players import search_players
 from nba_compare.table import (
     build_stat_table, build_stat_flags, render_stat_table_html,
-    formats_and_lower_is_better, STAT_DEFS, DEFAULT_STAT_LABELS,
+    formats_and_lower_is_better, STAT_DEFS, STAT_FAMILY, DEFAULT_STAT_LABELS,
 )
 from nba_compare.formulas import safe_eval, validate_formula, flatten_block_for_formula
 from nba_compare.session_config import serialize_config, deserialize_config, ConfigError
@@ -41,8 +41,10 @@ from nba_compare.playoffs import (
     round_labels_present, build_round_comparison_table,
 )
 from nba_compare.league import (
-    ROW_UNITS, LeagueQuery, LeagueRows, league_rows, family_values, families_for, family_is_slow,
-    family_applies, plan, estimate_seconds, build_league_table, FAMILY_NAMES,
+    ROW_UNITS, INFO_COLUMNS, LeagueQuery, LeagueRows, GameRank, StatCondition, CONDITION_OPS,
+    condition_families, meet_conditions, quick_conditions, quick_filtered_games, league_games, league_rows, family_values, families_for,
+    family_is_slow, family_applies, plan, estimate_seconds, rank_seconds, build_league_table, FAMILY_NAMES,
+    WARN_SECONDS, PER_GAME_BY_DEFAULT, per_game_capable, split_conditions,
 )
 
 st.set_page_config(page_title="Basketball Compare", layout="wide")
@@ -312,6 +314,7 @@ def set_game_filter_state(gf: GameFilter, enabled: bool = True):
     st.session_state.gf_vs_mode = gf.vs_players_mode
     st.session_state.gf_opp_finish = gf.opp_finish
     st.session_state.gf_team_finish = gf.team_finish
+    st.session_state.gf_same_ages = gf.same_ages
     st.session_state.gf_on = enabled
 
 
@@ -339,6 +342,7 @@ def game_filter_from_state() -> GameFilter:
         vs_players_mode=st.session_state.get("gf_vs_mode", "Any"),
         opp_finish=st.session_state.get("gf_opp_finish", "Any"),
         team_finish=st.session_state.get("gf_team_finish", "Any"),
+        same_ages=st.session_state.get("gf_same_ages", False),
     )
 
 
@@ -656,6 +660,53 @@ with st.sidebar.expander("Save / Load setup", expanded=False):
             st.success(msg)
             st.rerun()
 
+# ---------- import play-by-play ----------
+
+def reload_data():
+    """Drop every cached store and everything computed from one, so the next
+    run reads the game logs again -- with the imported games as they are now."""
+    st.cache_resource.clear()
+    st.cache_data.clear()
+    pbp_import.clear_derived_caches()
+
+
+with st.sidebar.expander("Import play-by-play", expanded=False):
+    st.caption(
+        "Add games the dataset doesn't have yet -- the season in progress -- from a play-by-play "
+        "file with lineup columns (HOME_1 ... AWAY_5), like the NBA Encyclopedia's pbp_<season>.csv. "
+        "They're kept on this machine and loaded on every start. Re-import the whole file to refresh "
+        "it; once the dataset has a game, its official box score is used instead."
+    )
+    imported = pbp_import.summary()
+    for row in imported.itertuples():
+        kind = "regular season" if row.SEASON_TYPE == "regular" else "playoffs"
+        st.write(f"**{row.LEAGUE} {season_str(row.SEASON, row.LEAGUE)}** {kind}: "
+                 f"{row.GAMES} games, through {row.LAST_DATE}")
+    pbp_file = st.file_uploader("Play-by-play file", type=["csv", "gz", "parquet"], key="pbp_upload")
+    if st.button("Import games", disabled=pbp_file is None):
+        try:
+            with st.spinner("Building box scores from the play-by-play..."):
+                result = pbp_import.convert(pbp_import.read_pbp(pbp_file, pbp_file.name))
+                pbp_import.save(result)
+        except (ValueError, KeyError) as e:
+            st.error(f"Couldn't import {pbp_file.name}: {e}")
+        else:
+            counts = ", ".join(
+                f"{n} {league} {'regular season' if kind == 'regular' else 'playoff'} games"
+                for (league, kind), n in result.games().items()
+            )
+            skipped = ", ".join(f"{n} {reason}" for reason, n in result.skipped.items())
+            st.session_state["_pbp_import_msg"] = f"Imported {counts}." + (f" Skipped {skipped}." if skipped else "")
+            reload_data()
+            st.rerun()
+    if not imported.empty and st.button("Remove imported games"):
+        pbp_import.remove()
+        reload_data()
+        st.rerun()
+
+if "_pbp_import_msg" in st.session_state:
+    st.toast(st.session_state.pop("_pbp_import_msg"))
+
 # ---------- custom formulas ----------
 
 st.sidebar.header("Custom stat formulas")
@@ -753,10 +804,12 @@ def current_game_filter() -> GameFilter:
     return game_filter_from_state() if st.session_state.get("gf_on", True) else GameFilter()
 
 
-def render_game_filters(filter_leagues: set[str], directory: pd.DataFrame, show_league: bool, intro: str):
+def render_game_filters(filter_leagues: set[str], directory: pd.DataFrame, show_league: bool, intro: str,
+                        comparison: bool = False):
     """The "Game filters" expander. filter_leagues: whose teams the opponent
     picker lists; show_league: tag opponent players with their league (when
-    the player search covers both)."""
+    the player search covers both); comparison: offer "Same ages only",
+    which only means something with rows side by side."""
     with st.expander("Game filters", expanded=False):
         st.caption(intro)
         if "gf_on" not in st.session_state:
@@ -773,6 +826,16 @@ def render_game_filters(filter_leagues: set[str], directory: pd.DataFrame, show_
         )
         render_quick_buttons(QUICK_SEASON_FILTERS, "season", per_row=3)
         render_condition_rows("season", "+ Add season qualifier")
+        if comparison:
+            st.toggle(
+                "Same ages only", key="gf_same_ages",
+                help="Keep every row to the season ages all of them cover -- a 22-year-old's career "
+                     "next to a veteran's keeps only the veteran's seasons up to 22. Seasons are "
+                     "matched by age on February 1 (Basketball-Reference's season age), after the "
+                     "qualifiers above; a duo's age is its two players' average. NBA only: a row "
+                     "without birthdates keeps no seasons. For exact age at each game instead, add "
+                     "an Age game condition below.",
+            )
 
         st.divider()
         st.markdown("**Game conditions**")
@@ -1061,6 +1124,23 @@ def render_stat_notes(stat_labels: list[str], mixed_leagues: bool = False, head_
             "per 48 minutes in the WNBA too (Basketball-Reference shows WS/40 there). Blank for "
             "NBA seasons before 1977-78, which have no player turnovers."
         )
+    if any(STAT_FAMILY.get(lbl) == "awards" for lbl in stat_labels):
+        st.caption(
+            "**Awards** are season-level: each counts every season this column's games cover, in "
+            "the playoff table as well as the regular-season one -- so a regular-season MVP shows "
+            "beside the playoff run that followed it. **Shares** = points won \u00f7 the most a "
+            "player could have won that year, summed over the seasons (Basketball-Reference's "
+            "award shares), the one voting number that compares across eras of different voter "
+            "counts and ballots. **1st Shares** = the share of ballots naming him first, summed the "
+            "same way. **Best Finish** = best place in the voting. All-NBA/All-Defense/All-Rookie "
+            "count every selection, **1st** the "
+            "1st-team ones. — means the award didn't exist yet in any of these seasons (MVP from "
+            "1955-56, ROY 1947-48, All-NBA 1946-47, All-Rookie 1962-63, "
+            "All-Defense and Finals MVP 1968-69, DPOY and 6MOY 1982-83, MIP 1985-86, Conf Finals "
+            "MVP 2021-22, Clutch POY 2022-23, Cup MVP 2023-24) or, for Shares, that no "
+            "ballot totals survive (most ROY votes before 1963-64, All-NBA 1950-51 to 1960-61). "
+            "NBA only for now."
+        )
     if mixed_leagues:
         st.caption(
             "**NBA and WNBA side by side**: each row is measured against its own league -- %ile "
@@ -1118,8 +1198,15 @@ def get_league_family_cache() -> dict:
 
 
 @st.cache_resource(max_entries=4, show_spinner=False)
-def get_league_rows(query: LeagueQuery) -> LeagueRows:
-    return league_rows(get_stores()[query.league], query)
+def get_league_rows(query: LeagueQuery, _games=None, _on_progress=None) -> LeagueRows:
+    """_games: get_league_games(query.games_query), for a game table."""
+    return league_rows(get_stores()[query.league], query, _games, _on_progress)
+
+
+@st.cache_resource(max_entries=4, show_spinner=False)
+def get_league_games(query: LeagueQuery) -> tuple[pd.DataFrame, int]:
+    """Every game that could be a row of a game table, before it's ranked."""
+    return league_games(get_stores()[query.league], query)
 
 
 @st.cache_resource
@@ -1137,6 +1224,23 @@ def league_family_values(rows: LeagueRows, family: str, on_progress=None) -> dic
     return cache[key]
 
 
+def compute_league_families(rows: LeagueRows, families) -> dict:
+    """{family: league_family_values} for each, cheapest first, under one
+    progress bar."""
+    parts = {}
+    to_compute = sorted(families, key=lambda f: estimate_seconds([f], len(rows), rows.player_seasons))
+    bar = st.progress(0.0) if to_compute else None
+    for i, family in enumerate(to_compute):
+        text = f"Computing {FAMILY_NAMES[family]} for {len(rows):,} rows…"
+        bar.progress(i / len(to_compute), text=text)
+        parts[family] = league_family_values(
+            rows, family, lambda frac, i=i, text=text: bar.progress((i + frac) / len(to_compute), text=text),
+        )
+    if bar is not None:
+        bar.empty()
+    return parts
+
+
 def _restore_league_widget(key: str, default):
     """League-table widgets aren't drawn in the comparison view, and Streamlit
     drops an undrawn widget's state -- so each one's value is kept in
@@ -1151,6 +1255,107 @@ def _remember_league_widgets(*keys: str):
 
 def _confirm_league_families(query: LeagueQuery, held: frozenset):
     st.session_state["_lg_confirmed"] = (query, held)
+
+
+def _confirm_game_rank(query: LeagueQuery):
+    st.session_state["_lg_rank_confirmed"] = query
+
+
+def _confirm_conditions(query: LeagueQuery, families: frozenset):
+    st.session_state["_lg_conditions_confirmed"] = (query, families)
+
+
+def _add_condition():
+    st.session_state.lg_conditions.append({"id": uuid.uuid4().hex[:8], "stat": "PTS/G", "op": "≥", "value": 0.0})
+
+
+def _remove_condition(cond_id: str):
+    st.session_state.lg_conditions = [c for c in st.session_state.lg_conditions if c["id"] != cond_id]
+
+
+def _decimals(fmt: str) -> int:
+    """A table format's decimal places: "{:+.3f}" -> 3."""
+    spec = fmt[2:-1] if fmt.startswith("{:") and fmt.endswith("}") else ".3f"
+    return int(spec.lstrip("+").lstrip(".").rstrip("f") or 0)
+
+
+def render_stat_conditions(query: LeagueQuery, formulas: dict, formats: dict) -> tuple[StatCondition, ...]:
+    """
+    The "Stat conditions" expander: rows kept only when their own values
+    pass every condition -- PTS/G ≥ 25, MVP Shares > 0 -- so the other
+    columns can be sorted among just those players. Any stat or formula
+    with a value for these rows can be one. A condition switched to "Each
+    game" keeps the games passing it instead (StatCondition.per_game) --
+    only for a stat a single game has (league.per_game_capable), and not
+    for game rows, which are single games already. The list lives in
+    session_state.lg_conditions rather than only in its widgets, so it
+    survives a trip to Compare players.
+    """
+    conditions = st.session_state.setdefault("lg_conditions", [])
+    options = [l for l in combined_stat_defs
+               if all(family_applies(f, query) for f in families_for([l], formulas))]
+    out = []
+    with st.expander(f"Stat conditions ({len(conditions)})" if conditions else "Stat conditions",
+                     expanded=bool(conditions)):
+        st.caption(
+            "Keep only the rows whose **own** numbers pass every condition -- PTS/G ≥ 25, MVP Shares > 0 "
+            "-- then sort any column among just those. Judged on the value the table shows, so a blank "
+            "(not recorded, or under the minimums) never passes. A condition's stat joins the table "
+            "as a column. Conditions are computed first and the other columns only for the rows left, "
+            "so a condition makes a slow table quicker."
+            + (" For game rows, the conditions pick which games compete for the top spots." if query.unit == "game" else
+               "  \n**Each game** judges every game instead of the row: PTS/G ≥ 25 keeps only the games the "
+               "player scored 25+ in, and every column is then built from just those, like a game filter. "
+               "It's for box score stats, formulas over them, and age, size and position (on by default for "
+               "those -- a row's Age is an average, so Age ≥ 35 on the row would keep a whole career that "
+               "averages 35). Stats that only exist over many games, like Win Shares or awards, can't use it.")
+        )
+        for cond in conditions:
+            if cond["stat"] not in options:
+                cond["stat"] = "PTS/G" if "PTS/G" in options else options[0]
+            stat_key, op_key = f"lg_cond_stat_{cond['id']}", f"lg_cond_op_{cond['id']}"
+            if st.session_state.get(stat_key) not in options:
+                st.session_state[stat_key] = cond["stat"]
+            st.session_state.setdefault(op_key, cond["op"])
+            cols = st.columns([4, 1, 2, 2, 1], vertical_alignment="bottom")
+            stat = cols[0].selectbox("Stat", options, key=stat_key, label_visibility="collapsed")
+            if stat != cond["stat"]:
+                cond["stat"], cond["value"] = stat, 0.0
+                cond.pop("per_game", None)
+            cond["op"] = cols[1].selectbox("Op", list(CONDITION_OPS), key=op_key, label_visibility="collapsed")
+            decimals = _decimals(formats.get(stat, DEFAULT_FORMULA_FMT))
+            # Keyed by stat too, so picking another stat starts its value over.
+            value_key = f"lg_cond_val_{cond['id']}_{stat}"
+            st.session_state.setdefault(value_key, float(cond["value"]))
+            cond["value"] = cols[2].number_input(
+                "Value", key=value_key, step=1.0 if decimals <= 1 else 0.01, format=f"%.{decimals}f",
+                label_visibility="collapsed",
+            )
+            per_game = False
+            if query.unit != "game":
+                capable = per_game_capable(stat, formulas)
+                # Keyed by stat too: a new stat starts at its own default.
+                per_game_key = f"lg_cond_pg_{cond['id']}_{stat}"
+                st.session_state.setdefault(per_game_key, capable and cond.get("per_game", stat in PER_GAME_BY_DEFAULT))
+                if not capable:
+                    st.session_state[per_game_key] = False
+                per_game = cols[3].toggle(
+                    "Each game", key=per_game_key, disabled=not capable,
+                    help=("Keep only the games passing this, and build every column from them -- "
+                          "instead of judging the row's value." if capable else
+                          "Only exists over many games, so it can only judge the row."),
+                )
+                cond["per_game"] = per_game
+            cols[4].button("✕", key=f"lg_cond_rm_{cond['id']}", on_click=_remove_condition,
+                           args=(cond["id"],), help="Remove this condition")
+            out.append(StatCondition(stat, cond["op"], float(cond["value"]), formulas.get(stat), per_game))
+        st.button("+ Add condition", key="lg_cond_add", on_click=_add_condition)
+    return tuple(out)
+
+
+# How many games a game table keeps -- the rest of a season's ~26,000
+# player-games are never computed (league.top_games).
+GAME_TABLE_SIZES = [50, 100, 250, 500, 1000]
 
 
 # The league table is an AG Grid rather than st.dataframe for one reason: its
@@ -1175,6 +1380,21 @@ _BLANKS_LAST = JsCode("""function(a, b, nodeA, nodeB, isDesc) {
 }""")
 
 
+# A game table re-ranks on a header click, so the grid sends back which
+# column it's sorted on -- just that, not every row. Only for a click: the
+# sort the app sets on a fresh grid fires sortChanged too, and sending that
+# back would rerun the app for nothing.
+_CLICKED_SORT = JsCode("""function(e) {
+    var api = e.eventData.api;
+    var sorted = api.getColumnState().filter(function(c) { return c.sort; })[0];
+    if (!sorted) return null;
+    return {label: api.getColumn(sorted.colId).getColDef().headerName, sort: sorted.sort};
+}""")
+_HEADER_CLICKS_ONLY = JsCode(
+    "function(e) { return !!e.eventData && e.eventData.source === 'uiColumnSorted'; }"
+)
+
+
 def _number_formatter(fmt: str) -> JsCode:
     """A table format ("{:.1f}", "{:+.3f}") as an AG Grid valueFormatter."""
     spec = fmt[2:-1] if fmt.startswith("{:") and fmt.endswith("}") else ".3f"
@@ -1186,8 +1406,16 @@ def _number_formatter(fmt: str) -> JsCode:
     )
 
 
+def league_grid_key(columns) -> str:
+    # A new set of columns starts a fresh grid (and its default sort).
+    return "lg_grid_" + "|".join(columns)
+
+
 def render_league_grid(table: pd.DataFrame, stat_cols: list[str], formats: dict, sort_col: str | None,
-                       descending: bool, height: int):
+                       descending: bool, height: int, lower_is_better: set | None = None):
+    """lower_is_better: given for a game table, whose header clicks are
+    sent back (resolve_game_rank reads them) -- a stat's first click sorts
+    it best first, the second lowest/worst first."""
     # Columns go to AG Grid under plain ids: a stat label like "PTS/G" or a
     # formula name with a dot would read as a nested field path.
     ids = {col: f"c{i}" for i, col in enumerate(table.columns)}
@@ -1205,8 +1433,8 @@ def render_league_grid(table: pd.DataFrame, stat_cols: list[str], formats: dict,
                 # Wide enough for the header plus its sort arrow.
                 "width": max(72, 8 * len(col) + 44),
             }
-            if col == sort_col:
-                spec["sort"] = "desc" if descending else "asc"
+            if lower_is_better is not None:
+                spec["sortingOrder"] = ["asc", "desc"] if col in lower_is_better else ["desc", "asc"]
         elif col == "Champion":
             spec["hide"] = True  # read by getRowStyle, not shown
         else:
@@ -1215,7 +1443,13 @@ def render_league_grid(table: pd.DataFrame, stat_cols: list[str], formats: dict,
                 "pinned": "left" if col == "Player" else None,
                 "width": {"Player": 190, "Season": 90, "Round": 120, "Opp": 70, "Series": 80}.get(col, 100),
             }
+        if col == sort_col:
+            spec["sort"] = "desc" if descending else "asc"
         column_defs.append(spec)
+    reporting = {} if lower_is_better is None else dict(
+        update_on=["sortChanged"], data_return_mode=DataReturnMode.CUSTOM,
+        custom_jscode_for_grid_return=_CLICKED_SORT, should_grid_return=_HEADER_CLICKS_ONLY,
+    )
     AgGrid(
         table.rename(columns=ids),
         gridOptions={
@@ -1231,10 +1465,93 @@ def render_league_grid(table: pd.DataFrame, stat_cols: list[str], formats: dict,
             ),
             "suppressCellFocus": True,
         },
-        height=height, theme="streamlit", allow_unsafe_jscode=True, update_on=[],
-        # A new set of columns starts a fresh grid (and its default sort).
-        key="lg_grid_" + "|".join(table.columns),
+        height=height, theme="streamlit", allow_unsafe_jscode=True,
+        key=league_grid_key(table.columns), **({"update_on": []} | reporting),
     )
+
+
+def resolve_game_rank(query: LeagueQuery, teams_col, stat_labels: list[str], formulas: dict, top: int,
+                      search: str, lower_is_better: set, grid_key: str):
+    """
+    A game table's Teams picker, and (`query` with its GameRank, the sort to
+    show it in as (column, descending)) -- or None when there's nothing to
+    rank by. The games are the best by whichever stat header was clicked
+    last in the grid (render_league_grid reports it), lowest first when the
+    click sorted it ascending. A click on Player, Date, ... only re-orders
+    the games already there. Ranking by a box score stat is quick; anything
+    else is computed for every game first, so a slow one waits for a click
+    on its load button -- the table keeps the last ranking meanwhile, the
+    way plan() holds back slow columns.
+    """
+    # A stat that's blank for every single game (%ile, consistency, series)
+    # can't pick the top ones.
+    rankable = [l for l in stat_labels if all(family_applies(f, query) for f in families_for([l], formulas))]
+    if not rankable:
+        st.info("None of the chosen stats has a value for a single game -- add one to rank by (PTS/G, say).")
+        return None
+
+    with st.spinner(f"Gathering every {query.league} player's games…"):
+        candidates, _ = get_league_games(query.games_query)
+    teams = sorted(candidates["TEAM_ABBREVIATION"].dropna().unique())
+    teams_key = f"lg_teams_{query.league}"
+    st.session_state[teams_key] = [t for t in st.session_state.get(teams_key, []) if t in teams]
+    picked_teams = teams_col.multiselect("Teams", teams, key=teams_key, placeholder="Every team")
+    narrowing = GameRank("", 0, player=search.strip(), teams=tuple(picked_teams))
+    # The games a slow ranking stat would be computed for: after the search,
+    # teams and the quick stat conditions.
+    n = len(quick_filtered_games(dataclasses.replace(query, rank=narrowing), candidates))
+
+    def ranked(label: str, ascending: bool) -> LeagueQuery:
+        return dataclasses.replace(query, rank=dataclasses.replace(
+            narrowing, label=label, top=top, ascending=ascending, expr=formulas.get(label)))
+
+    def confirm_key(q: LeagueQuery) -> LeagueQuery:
+        # Confirmed once per ranking -- showing more or fewer of it is free.
+        return dataclasses.replace(q, rank=dataclasses.replace(q.rank, top=0))
+
+    # The grid's last header click; else the ranking the table had last
+    # (the click is lost when the grid isn't drawn, e.g. in Compare players).
+    clicked = st.session_state.get(grid_key)
+    clicked = clicked if isinstance(clicked, dict) and clicked.get("label") else None
+    saved = st.session_state.setdefault("_lg_saved", {}).get("lg_rank")
+    default = "PTS/G" if "PTS/G" in rankable else rankable[0]
+    choices = [
+        (clicked["label"], clicked["sort"] == "asc") if clicked else None,
+        tuple(saved) if saved else None,
+        (default, default in lower_is_better),
+    ]
+    picked, pending = None, None
+    for choice in choices:
+        if choice is None or choice[0] not in rankable:
+            continue
+        q = ranked(*choice)
+        seconds = rank_seconds(q, n, formulas)
+        if seconds <= WARN_SECONDS or st.session_state.get("_lg_rank_confirmed") == confirm_key(q):
+            picked = q
+            break
+        pending = pending or (q, seconds)
+
+    if pending:
+        q, seconds = pending
+        label = q.rank.label
+        slow = sorted(f for f in families_for([label], formulas) - {"box"} if family_applies(f, q))
+        now = f"These are still the top {top:,} by {picked.rank.label}. " if picked else ""
+        with st.container(border=True):
+            st.warning(
+                f"**{now}Loading the {'lowest' if q.rank.ascending else 'best'} games by {label}** means "
+                f"computing {', '.join(FAMILY_NAMES[f] for f in slow)} for every one of the {n:,} games "
+                f"first, about **{seconds:.0f} s**. A box score stat (or a formula over them) ranks in "
+                f"about a second -- narrowing the seasons, the minutes, the player or a quick stat "
+                f"condition (PTS/G ≥ 30, say) leaves fewer games to compute it for."
+            )
+            st.button(f"Rank by {label} (~{seconds:.0f} s)", type="primary",
+                      on_click=_confirm_game_rank, args=(confirm_key(q),))
+    if picked is None:
+        return None
+    st.session_state["_lg_saved"]["lg_rank"] = (picked.rank.label, picked.rank.ascending)
+    if clicked:
+        return picked, (clicked["label"], clicked["sort"] != "asc")
+    return picked, (picked.rank.label, not picked.rank.ascending)
 
 
 def render_league_view():
@@ -1269,33 +1586,57 @@ def render_league_view():
         st.session_state["lg_unit"] = "season"
     unit = cols[2].radio(
         "Rows", units, key="lg_unit", format_func={
-            "player": "Player", "season": "Season", "series": "Series",
+            "player": "Player", "season": "Season", "series": "Series", "game": "Game",
         }.get,
         help="**Player**: each player's games across the seasons picked, in one row. **Season**: "
              "one row per player-season. **Series** (playoffs): one row per playoff series a player "
-             "played in. A gold row won the title: a player-season of a champion, or a series in a "
-             "title run (a Player row only when the table is one season).",
+             "played in. **Game**: one row per game a player played -- the best ones by whichever "
+             "stat column you sort. A gold row won the title: a player-season of a champion, a series in a title "
+             "run, a game for that season's champion (a Player row only when the table is one season).",
     )
+    is_game = unit == "game"
 
     gp_key = f"lg_min_gp_{season_type}"
     _restore_league_widget(gp_key, 10 if season_type == "regular" else 1)
     _restore_league_widget("lg_min_mpg", 0.0)
     _restore_league_widget("lg_search", "")
+    _restore_league_widget("lg_top", 100)
     row_cols = st.columns([1, 1, 2, 3])
-    min_games = row_cols[0].number_input(
-        "Min games", min_value=0, step=1, key=gp_key,
-        help="Leave out rows with fewer games (counted after the game filter) -- otherwise a "
-             "one-game 1.000 TS% tops every rate column.",
+    if is_game:
+        top = row_cols[0].selectbox(
+            "Show top", GAME_TABLE_SIZES, key="lg_top", format_func=lambda n: f"{n:,} games",
+            help="Only this many games are loaded -- the best by the stat column the table is "
+                 "sorted on. The rest of the season's games are never computed, which is what keeps "
+                 "a whole season of games quick.",
+        )
+        min_games = 0
+    else:
+        min_games = row_cols[0].number_input(
+            "Min games", min_value=0, step=1, key=gp_key,
+            help="Leave out rows with fewer games (counted after the game filter) -- otherwise a "
+                 "one-game 1.000 TS% tops every rate column.",
+        )
+    min_minutes = row_cols[1].number_input(
+        "Min MIN" if is_game else "Min MIN/G", min_value=0.0, step=1.0, key="lg_min_mpg",
+        help="Leave out games with fewer minutes -- a 3-minute 3-for-3 isn't a great shooting night."
+        if is_game else None,
     )
-    min_minutes = row_cols[1].number_input("Min MIN/G", min_value=0.0, step=1.0, key="lg_min_mpg")
     search = row_cols[2].text_input("Find player", key="lg_search", placeholder="Type a name…")
-    _remember_league_widgets("lg_season_type", "lg_unit", gp_key, "lg_min_mpg", "lg_search")
+    _remember_league_widgets(
+        "lg_season_type", "lg_unit", "lg_top" if is_game else gp_key, "lg_min_mpg", "lg_search")
     saved[range_key] = (lo, hi)
 
     render_game_filters({league}, directory, False, LEAGUE_FILTER_INTRO)
-    game_filter = current_game_filter()
+    # "Same ages only" lines up rows of a comparison; a league table has none to line up.
+    game_filter = dataclasses.replace(current_game_filter(), same_ages=False)
 
     formulas = {f["label"]: f["expr"] for f in st.session_state.custom_formulas}
+    formats, lower_is_better = formats_and_lower_is_better(combined_stat_defs)
+    query = LeagueQuery(league, seasons, season_type, unit, game_filter, int(min_games), float(min_minutes))
+    conditions = render_stat_conditions(query, formulas, formats)
+    # Each-game conditions narrow every row's games; the rest judge rows.
+    game_conditions, row_conditions = split_conditions(conditions)
+    query = dataclasses.replace(query, conditions=row_conditions, game_conditions=game_conditions)
 
     def mark_slow(label: str) -> str:
         return f"{label}  ⏱" if any(family_is_slow(f) for f in families_for([label], formulas)) else label
@@ -1308,36 +1649,86 @@ def render_league_view():
     if not stat_labels:
         st.caption("No stats selected — pick some above.")
         return
+    # A condition's stat is shown too, so the rows it kept can be checked.
+    stat_labels = stat_labels + list(dict.fromkeys(c.label for c in conditions if c.label not in stat_labels))
 
-    query = LeagueQuery(league, seasons, season_type, unit, game_filter, int(min_games), float(min_minutes))
-    with st.spinner(f"Gathering every {league} player's games…"):
-        rows = get_league_rows(query)
+    if is_game:
+        grid_key = league_grid_key([*INFO_COLUMNS["game"], *(l for l in stat_labels if l in STAT_DEFS or l in formulas)])
+        resolved = resolve_game_rank(query, row_cols[3], stat_labels, formulas, int(top), search,
+                                     lower_is_better, grid_key)
+        if resolved is None:
+            return
+        query, (sort_col, descending) = resolved
+        if sort_col not in INFO_COLUMNS["game"] and sort_col not in stat_labels:
+            sort_col, descending = query.rank.label, not query.rank.ascending
+        n_candidates = len(quick_filtered_games(query, get_league_games(query.games_query)[0]))
+        seconds = rank_seconds(query, n_candidates, formulas)
+        bar = st.progress(0.0) if seconds > 1 else None
+        text = f"Ranking {n_candidates:,} games by {query.rank.label}…"
+        with st.spinner(text):
+            rows = get_league_rows(
+                query, get_league_games(query.games_query),
+                (lambda frac: bar.progress(frac, text=text)) if bar is not None else None,
+            )
+        if bar is not None:
+            bar.empty()
+    else:
+        with st.spinner(f"Gathering every {league} player's games…"):
+            rows = get_league_rows(query.unconditioned)
+    unconditioned_count = len(rows)
+
+    # Stat conditions, in two steps: the quick ones (box score, awards, ...)
+    # on every row, then the slow ones (Win Shares, ...) on the rows left --
+    # and every other column only for the rows meeting all of them.
+    condition_parts = {}
+    if row_conditions and not is_game:
+        quick = dataclasses.replace(query, conditions=quick_conditions(query))
+        if quick.conditions:
+            condition_parts = compute_league_families(rows, condition_families(quick))
+            rows = meet_conditions(rows, quick, condition_parts)
+        if quick.conditions != row_conditions:
+            cache = get_league_family_cache()
+            todo = {f for f in condition_families(query) - set(condition_parts) if (rows.query, f) not in cache}
+            seconds = estimate_seconds(todo, len(rows), rows.player_seasons)
+            confirmed = st.session_state.get("_lg_conditions_confirmed") == (query, frozenset(todo))
+            if seconds > WARN_SECONDS and not confirmed:
+                slow = [str(c) for c in row_conditions if c not in quick.conditions]
+                with st.container(border=True):
+                    st.warning(
+                        f"**Stat conditions not applied yet:** {', '.join(slow)} -- checking "
+                        f"{'it' if len(slow) == 1 else 'them'} needs "
+                        f"{', '.join(FAMILY_NAMES[f] for f in sorted(todo) if family_is_slow(f))} for {len(rows):,} rows, "
+                        f"about **{seconds:.0f} s**. A quick condition alongside (PTS/G, MIN/G, MVP "
+                        f"Shares, ...) is checked first and leaves fewer rows to check, and so do fewer "
+                        f"seasons or higher minimums."
+                    )
+                    st.button(f"Apply {'it' if len(slow) == 1 else 'them'} (~{seconds:.0f} s)", type="primary",
+                              on_click=_confirm_conditions, args=(query, frozenset(todo)))
+                return
+            condition_parts |= compute_league_families(rows, condition_families(query) - set(condition_parts))
+            rows = meet_conditions(rows, query, condition_parts)
+
     if not len(rows):
-        st.info("No players left -- loosen the minimums or the game filter.")
+        st.info(
+            f"No {'games' if is_game else 'players'} left -- loosen the minimums, the game filter"
+            + (" or the stat conditions" if conditions else "")
+            + (", or sort by a stat these games have." if is_game else ".")
+        )
         return
 
     # Families already computed for these rows cost nothing; plan() holds
-    # back the expensive rest when they'd make the table slow.
+    # back the expensive rest when they'd make the table slow. A condition's
+    # family is computed already, over every row before the conditions.
     needed = families_for(stat_labels, formulas)
     cache = get_league_family_cache()
-    done = {f for f in needed if (query, f) in cache}
+    done = {f for f in needed if (query, f) in cache or f in condition_parts}
     run_now, held, held_seconds = plan(rows, needed, done)
     if held and st.session_state.get("_lg_confirmed") == (query, frozenset(held)):
         run_now, held = run_now | held, set()
 
-    parts = {}
-    to_compute = sorted(run_now, key=lambda f: estimate_seconds([f], len(rows), rows.player_seasons))
-    bar = st.progress(0.0) if to_compute else None
-    for i, family in enumerate(to_compute):
-        text = f"Computing {FAMILY_NAMES[family]} for {len(rows):,} rows…"
-        bar.progress(i / len(to_compute), text=text)
-        parts[family] = league_family_values(
-            rows, family, lambda frac, i=i, text=text: bar.progress((i + frac) / len(to_compute), text=text),
-        )
-    if bar is not None:
-        bar.empty()
+    parts = compute_league_families(rows, run_now)
     for family in done:
-        parts[family] = league_family_values(rows, family)
+        parts[family] = condition_parts.get(family) or league_family_values(rows, family)
 
     if held:
         held_stats = [label for label in stat_labels if families_for([label], formulas) & held]
@@ -1354,7 +1745,10 @@ def render_league_view():
 
     # Series logs only exist in the playoffs and seeds only in the regular
     # season -- blank by definition here, so say where they are instead.
-    other_type = {f for f in needed if f in ("depth", "avg_seed") and not family_applies(f, query)}
+    other_type = {
+        f for f in needed
+        if (f, season_type) in (("depth", "regular"), ("avg_seed", "playoffs")) and not (f == "depth" and is_game)
+    }
     if other_type:
         other = "playoffs" if season_type == "regular" else "regular"
         st.caption(
@@ -1366,48 +1760,68 @@ def render_league_view():
     table = build_league_table(rows, parts, stat_labels, formulas).reset_index(drop=True)
     stat_cols = [c for c in table.columns if c not in rows.info.columns]
 
-    teams = sorted({t for cell in table["Team"] for t in cell.split("/") if t})
-    picked_teams = row_cols[3].multiselect("Teams", teams, key=f"lg_teams_{league}", placeholder="Every team")
     shown = table
-    if search:
-        shown = shown[shown["Player"].str.contains(search, case=False, na=False, regex=False)]
-    if picked_teams:
-        shown = shown[shown["Team"].map(lambda cell: bool(set(cell.split("/")) & set(picked_teams)))]
-
-    formats, lower_is_better = formats_and_lower_is_better(combined_stat_defs)
-    sort_col = ("PTS/G" if "PTS/G" in stat_cols else stat_cols[0]) if stat_cols else None
+    if not is_game:  # a game table is narrowed to the search and teams before ranking
+        teams = sorted({t for cell in table["Team"] for t in cell.split("/") if t})
+        picked_teams = row_cols[3].multiselect("Teams", teams, key=f"lg_teams_{league}", placeholder="Every team")
+        if search:
+            shown = shown[shown["Player"].str.contains(search, case=False, na=False, regex=False)]
+        if picked_teams:
+            shown = shown[shown["Team"].map(lambda cell: bool(set(cell.split("/")) & set(picked_teams)))]
+        sort_col = ("PTS/G" if "PTS/G" in stat_cols else stat_cols[0]) if stat_cols else None
+        descending = sort_col not in lower_is_better
     if sort_col:
-        shown = shown.sort_values(sort_col, ascending=sort_col in lower_is_better, na_position="last")
+        shown = shown.sort_values(sort_col, ascending=not descending, na_position="last")
 
     what = f"{SEASON_TYPE_NAMES[season_type].lower()}, " + (
         season_str(seasons[0], league) if len(seasons) == 1
         else f"{season_str(seasons[0], league)} to {season_str(seasons[-1], league)}"
         + (", seasons combined" if unit == "player" else "")
     )
-    noun = {"player": "players", "season": "player-seasons", "series": "player-series"}[unit]
-    count = f"{len(shown):,} of {len(rows):,} {noun}" if len(shown) != len(rows) else f"{len(rows):,} {noun}"
+    noun = {"player": "players", "season": "player-seasons", "series": "player-series", "game": "games"}[unit]
+    if is_game:
+        by = f"{'lowest ' if query.rank.ascending else ''}{query.rank.label}"
+        count = (f"Top {len(rows):,} of {rows.games_kept:,} games by {by}"
+                 if len(rows) < rows.games_kept else f"{len(rows):,} games, by {by}")
+        minimums = f"min {min_minutes:g} MIN" if min_minutes else "no minutes floor"
+    else:
+        count = f"{len(shown):,} of {len(rows):,} {noun}" if len(shown) != len(rows) else f"{len(rows):,} {noun}"
+        minimums = f"min {int(min_games)} GP" + (f", {min_minutes:g} MIN/G" if min_minutes else "")
+    if conditions:
+        # Each-game ones narrow every row's games rather than dropping rows,
+        # so only the others have rows "meeting" them to count.
+        meeting = ("" if is_game or not row_conditions
+                   else f" -- {len(rows):,} of {unconditioned_count:,} {noun} meet them")
+        st.caption(f"**Stat conditions:** {' · '.join(map(str, conditions))}{meeting}")
     titles = int(shown["Champion"].sum())
-    st.caption(f"**{count}** · {what} · min {int(min_games)} GP" + (
-        f", {min_minutes:g} MIN/G" if min_minutes else "") + (
+    st.caption(f"**{count}** · {what} · {minimums}" + (
         f" · :orange-background[gold] = won the title ({titles:,} rows)" if titles else ""))
+    if is_game:
+        st.caption(
+            f"Each row is one game, and only the top {query.rank.top:,} by the sorted stat are loaded: "
+            "click a stat's header to load its best games (again for its lowest). Sorting Player, "
+            "Date, ... re-orders the games already here. %ile, consistency and series columns are "
+            "blank for a single game, and Win Shares count only that game."
+        )
     if unit == "series":
         st.caption(
             "Each row is one series: %ile is blank (it ranks whole seasons), and Win Shares and the "
             "series columns count only that series' games."
         )
-    if game_filter.is_active:
+    if game_filter.is_active or game_conditions:
         note = (
             " %ile rows show — while game conditions are on, since they rank whole seasons."
             if query.narrowed else ""
         )
         st.info(
-            "**Game filter on** — " + " · ".join(game_filter.describe())
+            "**Game filter on** — " + " · ".join([*game_filter.describe(), *map(str, game_conditions)])
             + f"  \nKept {rows.games_kept:,} of {rows.games_total:,} games." + note
         )
 
     render_league_grid(
-        shown, stat_cols, formats, sort_col, descending=sort_col not in lower_is_better,
+        shown, stat_cols, formats, sort_col, descending=descending,
         height=min(42 * (len(shown) + 1) + 10, 740),
+        lower_is_better=lower_is_better if is_game else None,
     )
     render_stat_notes(stat_labels)
     st.caption(
@@ -1625,7 +2039,7 @@ if head_to_head:
 
 render_game_filters(
     {s.league for s in valid_spans} or (set(data_config.LEAGUES) if league_mode == "Both" else {league_mode}),
-    directory, league_mode == "Both", INDIVIDUAL_FILTER_INTRO,
+    directory, league_mode == "Both", INDIVIDUAL_FILTER_INTRO, comparison=True,
 )
 
 game_filter = current_game_filter()
@@ -1684,8 +2098,20 @@ else:
                 "Season qualifiers keep whole seasons, so %ile rows and the playoff series breakdown "
                 "still apply to the seasons kept."
             )
+        described = game_filter.describe()
+        if game_filter.same_ages:
+            if len(valid_spans) == 2 and all(s.vs_player_ids for s in valid_spans):
+                ages = "Same ages only (not for head-to-head: both rows are already the same games)"
+            elif len(valid_spans) < 2:
+                ages = "Same ages only (needs two or more rows)"
+            elif result.age_window is None:
+                ages = "Same ages only — the rows share no season ages, so none are kept"
+            else:
+                low, high = result.age_window
+                ages = f"Same ages only: {low:g}" + (f"–{high:g}" if high != low else "")
+            described = [ages if d == "Same ages only" else d for d in described]
         st.info(
-            "**Game filter on** — " + " · ".join(game_filter.describe()) + "  \n"
+            "**Game filter on** — " + " · ".join(described) + "  \n"
             + "Kept — " + "; ".join(kept) + "  \n" + caveat
         )
     has_regular = any(agg["regular"] for agg in result.aggregates)

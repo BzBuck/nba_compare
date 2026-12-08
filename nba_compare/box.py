@@ -64,12 +64,7 @@ def box_sums(games: pd.DataFrame) -> dict:
     COUNTING_STATS and MIN_NUM. Plain sums can be added across groups
     (merge_box_sums), so a combination of series is still exact.
     """
-    vals = games[_COLS].to_numpy(dtype=float, copy=True)
-    if "SEASON" in games.columns:
-        pre = games["SEASON"].to_numpy() < FIRST_THREE_POINT_SEASON
-        for col in ("FG3M", "FG3A"):
-            column = vals[:, _IDX[col]]
-            column[pre & np.isnan(column)] = 0.0
+    vals = _values(games)
     present = ~np.isnan(vals)
     sums = np.where(present, vals, 0.0).sum(axis=0)
     counts = present.sum(axis=0)
@@ -83,6 +78,40 @@ def box_sums(games: pd.DataFrame) -> dict:
         "counts": {c: int(n) for c, n in zip(_COLS, counts)},
         "matched": matched,
     }
+
+
+def _values(games: pd.DataFrame) -> np.ndarray:
+    """_COLS as floats, blank 3PM/3PA before the 3-point line read as 0."""
+    vals = games[_COLS].to_numpy(dtype=float, copy=True)
+    if "SEASON" in games.columns:
+        pre = games["SEASON"].to_numpy() < FIRST_THREE_POINT_SEASON
+        for col in ("FG3M", "FG3A"):
+            column = vals[:, _IDX[col]]
+            column[pre & np.isnan(column)] = 0.0
+    return vals
+
+
+def box_sums_by_game(games: pd.DataFrame) -> list[dict]:
+    """box_sums() of each game (row) of `games` on its own, in row order --
+    the same dicts, built in one pass instead of one DataFrame per game,
+    which is what lets a league table rank every game of a season."""
+    vals = _values(games)
+    present = ~np.isnan(vals)
+    filled = np.where(present, vals, 0.0).tolist()
+    has = present.tolist()
+    matched_idx = {key: [_IDX[c] for c in parts] for key, parts in MATCHED_COLS.items()}
+    out = []
+    for row, row_has in zip(filled, has):
+        matched = {}
+        for key, idx in matched_idx.items():
+            ok = all(row_has[i] for i in idx)
+            matched[key] = ({c: row[i] if ok else 0.0 for c, i in zip(MATCHED_COLS[key], idx)}, int(ok))
+        out.append({
+            "sums": dict(zip(_COLS, row)),
+            "counts": {c: int(h) for c, h in zip(_COLS, row_has)},
+            "matched": matched,
+        })
+    return out
 
 
 def merge_box_sums(parts: list[dict]) -> dict:

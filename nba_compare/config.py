@@ -22,6 +22,16 @@ Two optional environment overrides:
                           "main" -- pin it to a sha if you ever need a run
                           to be reproducible against one version of the data.
 
+A file can also be STAGED: dropped in the project root while it's being
+checked and before it's pushed, under its dataset filename or its
+STAGED_NAMES name (the award voting is staged as award_voting.parquet). A
+staged file is read instead of the Hub's copy, so remove it once it's
+uploaded -- otherwise the app keeps reading the local one.
+
+Games not in the dataset at all yet -- a season in progress -- can be
+IMPORTED from play-by-play (pbp_import.py); they're kept in IMPORT_DIR and
+added to whatever the source above holds, never replacing a game it has.
+
 HF_TOKEN / HF_HOME are read by huggingface_hub itself; a token is only
 needed if the dataset is ever made private.
 """
@@ -45,6 +55,10 @@ DEFAULT_LEAGUE = "NBA"
 GAME_MINUTES = {"NBA": 48, "WNBA": 40}
 
 LOCAL_DIR_ENV = "NBA_COMPARE_DATA_DIR"
+# Where staged files sit (see the module docstring): the project root.
+STAGING_DIR = Path(__file__).resolve().parent.parent
+# Local names a staged file may go by besides its dataset filename.
+STAGED_NAMES = {"awards": "award_voting.parquet"}
 REVISION_ENV = "NBA_COMPARE_HF_REVISION"
 
 # Logical dataset key -> filename (with {league} = "nba"/"wnba"), shared by
@@ -55,7 +69,35 @@ FILENAMES = {
     "playoffs": "{league}_playoffs_gamelogs.parquet",
     "team_regular": "{league}_team_gamelogs.parquet",
     "team_playoffs": "{league}_team_playoffs_gamelogs.parquet",
+    "awards": "{league}_award_voting.parquet",
+    # Built from Basketball-Reference by scripts/build_player_bio.py.
+    "players": "{league}_players.parquet",
+    "player_positions": "{league}_player_positions.parquet",
 }
+
+# Datasets only some leagues have; every other key is in every league.
+# Award voting is NBA-only for now -- a WNBA store has no awards, and its
+# award stats show blank rather than zero.
+# Player bios (birthdate, height, weight) and positions are NBA-only too:
+# a WNBA row's age, height, weight and position stats are blank, and any
+# condition on them fails.
+LEAGUE_ONLY = {"awards": {"NBA"}, "players": {"NBA"}, "player_positions": {"NBA"}}
+
+
+def has_dataset(key: str, league: str) -> bool:
+    return league in LEAGUE_ONLY.get(key, LEAGUES)
+
+
+# Game logs rebuilt from play-by-play (see pbp_import.py) are kept here, one
+# folder per league under the dataset's filenames, and merged into each
+# store on load -- for games the dataset doesn't have yet.
+IMPORT_DIR = STAGING_DIR / "imported"
+IMPORTABLE = ("regular", "playoffs", "team_regular", "team_playoffs")
+
+
+def imported_path(key: str, league: str, import_dir: Path | None = None) -> Path:
+    """Where imported games for one dataset are kept (whether or not any are)."""
+    return (import_dir or IMPORT_DIR) / league.lower() / FILENAMES[key].format(league=league.lower())
 
 
 def local_data_dir() -> Path | None:
@@ -98,6 +140,10 @@ def resolve(key: str, league: str = DEFAULT_LEAGUE) -> str:
                 f"https://huggingface.co/datasets/{HF_REPO_ID} instead."
             )
         return str(path)
+
+    for name in (filename, STAGED_NAMES.get(key)):
+        if name and (STAGING_DIR / name).exists():
+            return str(STAGING_DIR / name)
 
     try:
         from huggingface_hub import hf_hub_download

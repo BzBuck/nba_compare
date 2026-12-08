@@ -28,9 +28,10 @@ import json
 #    optional.
 # 3: "league_mode" ("NBA", "WNBA" or "Both"). Older saves are all NBA.
 # 4: "game_filter" (filters.GameFilter.to_dict() plus "enabled"). Older
-#    saves load with no filter. "accolade_path" is no longer written (the
-#    awards UI was removed until there's real awards data); older saves
-#    that carry it still load -- the field is just ignored.
+#    saves load with no filter. "accolade_path" is no longer written (a
+#    leftover of the old CSV awards input -- awards now come from the
+#    dataset, see awards.py); older saves that carry it still load -- the
+#    field is just ignored.
 CONFIG_VERSION = 4
 
 LEAGUE_MODES = ("NBA", "WNBA", "Both")

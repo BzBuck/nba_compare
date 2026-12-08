@@ -56,6 +56,19 @@ loses its playoff games too. Only availability/role fields are offered:
 a production cutoff (PTS/G >= 25) would guarantee the very row it's
 compared on. See compare.qualifying_seasons.
 
+Age, height, weight and position (NBA only -- see data.game_bio) are
+"player" fields like the box score ones, read for each player of a duo:
+age is exact age on game day, and the position fields are that season's
+share of minutes at each position with that team, from Basketball-
+Reference's play-by-play estimates. Those exist from 1996-97 only, and a
+game before then fails any position condition rather than being guessed
+at. Age is also a season qualifier, in whole years on February 1 of the
+season (Basketball-Reference's season age), which keeps a season whole
+instead of splitting it at a birthday.
+
+"Same ages only" (GameFilter.same_ages, comparison table only) keeps each
+row to the season ages every row covers -- see compare.compare_spans.
+
 There's no starter/bench split: the game logs carry no starting-lineup
 column, and inferring it from minutes would be a minutes filter anyway.
 """
@@ -67,7 +80,7 @@ from typing import Callable
 
 import pandas as pd
 
-from .data import NBADataStore
+from .data import NBADataStore, POSITIONS, POSITION_COLS, BIO_COLS
 from . import playoffs as _playoffs
 
 OPS: dict[str, Callable] = {
@@ -245,6 +258,23 @@ GAME_FIELDS: dict[str, FieldDef] = {
     "3PM": FieldDef(_col("FG3M"), "player", "Threes made.", default_value=3),
     "FGA": FieldDef(_col("FGA"), "player", "Field goal attempts.", default_value=15),
     "+/-": FieldDef(_col("PLUS_MINUS"), "player", "Plus-minus (recorded from NBA 1996-97, WNBA 2008).", default_op=">", default_value=0),
+    "Age": FieldDef(_col("AGE"), "player",
+                    "Exact age on game day, in years -- < 25 is every game before the 25th birthday. "
+                    "A duo must each meet it. NBA only.",
+                    default_op="<", default_value=25, step=0.5, fmt="%.1f", duo_cols=("A_AGE", "B_AGE")),
+    "Height": FieldDef(_col("HEIGHT_IN"), "player",
+                       "Listed height in inches -- 6-6 is 78, 6-10 is 82, 7-0 is 84. A duo must each meet it. "
+                       "NBA only.",
+                       default_value=82, duo_cols=("A_HEIGHT_IN", "B_HEIGHT_IN")),
+    "Weight": FieldDef(_col("WEIGHT_LB"), "player",
+                       "Listed weight in pounds (one value for a whole career). A duo must each meet it. NBA only.",
+                       default_value=250, step=5, duo_cols=("A_WEIGHT_LB", "B_WEIGHT_LB")),
+    **{f"{pos}%": FieldDef(_col(col), "player",
+                           f"% of the player's minutes at {pos} that season with that team -- Basketball-"
+                           "Reference's play-by-play estimate, NBA 1996-97 on. Earlier games fail. A duo "
+                           "must each meet it.",
+                           default_value=50, step=5, duo_cols=(f"A_{col}", f"B_{col}"))
+       for pos, col in zip(POSITIONS, POSITION_COLS)},
     "Margin": FieldDef(lambda ctx: ctx.margin, "game",
                        "Final score margin from this row's team's side: +12 = won by 12, -5 = lost by 5.",
                        default_op=">=", default_value=10),
@@ -306,6 +336,7 @@ class GameFilter:
     opponents_mode: str = "Only"        # "Only" these opponents, or "Exclude" them
     opp_conference: str = "Any"         # "East"/"West", or "Same"/"Other" as this row's team
     season_conditions: tuple[Condition, ...] = ()  # whole-season qualifiers, SEASON_FIELDS only
+    same_ages: bool = False             # comparison only: keep every row to the season ages all rows share
     po_rounds: tuple[int, ...] = ()     # PLAYOFF_ROUNDS keys; empty = every round
     po_home_court: str = "Any"          # SERIES_HOME_COURT
     po_situation: str = "Any"           # SERIES_SITUATIONS
@@ -340,11 +371,12 @@ class GameFilter:
 
     @property
     def is_active(self) -> bool:
-        return self.filters_games or bool(self.season_conditions)
+        return self.filters_games or bool(self.season_conditions) or self.same_ages
 
     def describe(self) -> list[str]:
         """One short phrase per active part, for the caption above the tables."""
-        out = [f"Seasons with {c.describe()}" for c in self.season_conditions]
+        out = ["Same ages only"] if self.same_ages else []
+        out += [f"Seasons with {c.describe()}" for c in self.season_conditions]
         out += [c.describe() for c in self.conditions]
         if self.location != "Any":
             out.append(f"{self.location} games")
@@ -382,6 +414,7 @@ class GameFilter:
         return {
             "conditions": [{"field": c.field, "op": c.op, "value": c.value} for c in self.conditions],
             "season_conditions": [{"field": c.field, "op": c.op, "value": c.value} for c in self.season_conditions],
+            "same_ages": self.same_ages,
             "location": self.location,
             "result": self.result,
             "game_length": self.game_length,
@@ -433,6 +466,7 @@ class GameFilter:
         return cls(
             conditions=conditions,
             season_conditions=season_conditions,
+            same_ages=raw.get("same_ages") is True,
             location=pick("location", LOCATIONS),
             result=pick("result", RESULTS),
             game_length=pick("game_length", GAME_LENGTHS),
@@ -447,6 +481,20 @@ class GameFilter:
             opp_finish=pick("opp_finish", finishes),
             team_finish=pick("team_finish", finishes),
         )
+
+
+_BIO_GETTERS = {GAME_FIELDS[f].getter for f in ("Age", "Height", "Weight", *(f"{p}%" for p in POSITIONS))}
+
+
+def with_bio(games: pd.DataFrame, store: NBADataStore, season_type: str) -> pd.DataFrame:
+    """`games` plus data.BIO_COLS -- for a duo, A_/B_ copies for each half
+    (what the bio fields' duo_cols read) -- so the bio conditions can read
+    them like any column. Only built when a condition needs them."""
+    if "B_PLAYER_ID" in games.columns:
+        a = store.game_bio(games, season_type, "A_PLAYER_ID").add_prefix("A_")
+        b = store.game_bio(games, season_type, "B_PLAYER_ID").add_prefix("B_")
+        return pd.concat([games, a, b], axis=1)
+    return pd.concat([games.drop(columns=BIO_COLS, errors="ignore"), store.game_bio(games, season_type)], axis=1)
 
 
 def _holds(values: pd.Series, op: str, value: float) -> pd.Series:
@@ -470,6 +518,8 @@ def filter_mask(
     mask = pd.Series(True, index=games.index)
     if games.empty:
         return mask
+    if any(GAME_FIELDS[c.field].getter in _BIO_GETTERS for c in game_filter.conditions if c.field in GAME_FIELDS):
+        games = with_bio(games, store, season_type)
     ctx = _Ctx(games, store, season_type)
 
     for c in game_filter.conditions:
@@ -589,17 +639,27 @@ SEASON_FIELDS: dict[str, FieldDef] = {
     "MIN/G": FieldDef(lambda t, store: t["MIN/G"], "season",
                       "Minutes per game that season -- 30+ is starter-level. A duo must each meet it.",
                       default_value=30, duo_cols=("A_MIN/G", "B_MIN/G")),
+    "Age": FieldDef(lambda t, store: t["AGE"], "season",
+                    "Age that season in whole years, on February 1 (Basketball-Reference's season age) -- "
+                    "keeps whole seasons rather than splitting one at a birthday. A duo must each meet it. "
+                    "NBA only.",
+                    default_op="<=", default_value=25, duo_cols=("A_AGE", "B_AGE")),
 }
 
 
-def _season_table(games: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
-    """GP and MIN/G (plus a duo's A_/B_ MIN/G) per group of `keys` -- the
-    table SEASON_FIELDS getters read."""
+def _season_table(games: pd.DataFrame, keys: list[str], store: NBADataStore) -> pd.DataFrame:
+    """GP, MIN/G and season AGE (plus a duo's A_/B_ MIN/G and AGE) per group
+    of `keys` -- the table SEASON_FIELDS getters read."""
     grouped = games.groupby(keys)
     table = pd.DataFrame({"GP": grouped.size(), "MIN/G": grouped["MIN_NUM"].mean()})
+    seasons = pd.Series(table.index.get_level_values("SEASON"), index=table.index)
     if "A_MIN_NUM" in games.columns:
         table["A_MIN/G"] = grouped["A_MIN_NUM"].mean()
         table["B_MIN/G"] = grouped["B_MIN_NUM"].mean()
+        for half in ("A", "B"):
+            table[f"{half}_AGE"] = store.season_age(grouped[f"{half}_PLAYER_ID"].first(), seasons)
+    else:
+        table["AGE"] = store.season_age(grouped["PLAYER_ID"].first(), seasons)
     return table
 
 
@@ -625,7 +685,7 @@ def seasons_passing(games: pd.DataFrame, store: NBADataStore, conditions: tuple[
     """
     if games.empty:
         return []
-    table = _season_table(games, ["SEASON"])
+    table = _season_table(games, ["SEASON"], store)
     return sorted(int(s) for s in table.index[_season_mask(table, store, conditions)])
 
 
@@ -639,5 +699,5 @@ def player_seasons_passing(
     """
     if games.empty:
         return pd.MultiIndex.from_arrays([[], []], names=["PLAYER_ID", "SEASON"])
-    table = _season_table(games, ["PLAYER_ID", "SEASON"])
+    table = _season_table(games, ["PLAYER_ID", "SEASON"], store)
     return table.index[_season_mask(table, store, conditions)]

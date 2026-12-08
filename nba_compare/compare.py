@@ -7,12 +7,13 @@ from collections.abc import Mapping
 import dataclasses
 from functools import lru_cache
 import pandas as pd
-from .data import NBADataStore, COUNTING_STATS, TEAM_BOX_STATS
+from .data import NBADataStore, COUNTING_STATS, TEAM_BOX_STATS, POSITIONS, POSITION_COLS
 from .models import PlayerSpan, DuoSpan
 from . import playoffs as _playoffs
 from . import percentiles as _percentiles
 from . import filters as _filters
 from .win_shares import compute_win_shares
+from .awards import award_block
 from . import box as _box
 from .box import FIRST_THREE_POINT_SEASON
 
@@ -196,62 +197,65 @@ def _compute_team_context(games_with_team: pd.DataFrame, game_minutes: float = 4
     WNBA -- via team minutes played, which is why it needs TEAM_MIN):
       Pace = game_minutes * ((team_poss + opp_poss) / (2 * (team_MIN / 5)))
 
+    ORtg, DRtg, Net Rtg, pace and Poss/G are all figured over the SAME
+    games: those with both teams' possession columns. Before 1985 a team
+    line is often missing or rebuilt from the player logs for only some
+    games (data._reconstructed_team_lines), and the team's and opponent's
+    gaps fall on different games -- so an ORtg over one set of games minus a
+    DRtg over another made a Net Rtg that matched neither the games nor the
+    scoring margin. "coverage" is (those games, all games), for the
+    table's partial-coverage mark and the league table's minimums.
+
     Margin of victory (MOV) is the plain, un-pace-adjusted average scoring
     margin (team points - opponent points, per game) -- distinct from Net
     Rtg, which is the same idea but normalized to per-100-possessions so
     it's comparable across different paces. MOV only needs TEAM_PTS/
-    OPP_PTS, so it's computed off its own (looser) subset rather than
-    piggybacking on the fuller ORtg/DRtg possession-column requirements.
+    OPP_PTS, recorded for every game back to 1946, so it's over all the
+    span's games and is there even when the ratings aren't.
     """
-    valid = games_with_team.dropna(subset=["TEAM_PTS", "TEAM_FGA", "TEAM_OREB", "TEAM_FTA", "TEAM_TOV"])
-    if valid.empty:
-        return None
-    n = len(valid)
-    team_poss = (valid["TEAM_FGA"] - valid["TEAM_OREB"] + valid["TEAM_TOV"] + 0.44 * valid["TEAM_FTA"]).sum()
-    team_pts = valid["TEAM_PTS"].sum()
+    def possessions(rows: pd.DataFrame, side: str) -> float:
+        return (rows[f"{side}_FGA"] - rows[f"{side}_OREB"] + rows[f"{side}_TOV"] + 0.44 * rows[f"{side}_FTA"]).sum()
 
     result = {
-        "team_pts_per_game": team_pts / n,
-        "team_poss_per_game": team_poss / n,
-        "team_ortg": 100 * team_pts / team_poss if team_poss else None,
+        "team_pts_per_game": None,
+        "team_poss_per_game": None,
+        "team_ortg": None,
         "team_drtg": None,
         "team_net_rtg": None,
         "team_pace": None,
         "team_mov": None,
+        "estimated": False,
+        "coverage": (0, len(games_with_team)),
     }
-
-    valid_opp = games_with_team.dropna(subset=["OPP_PTS", "OPP_FGA", "OPP_OREB", "OPP_FTA", "OPP_TOV"])
-    if not valid_opp.empty:
-        opp_poss = (valid_opp["OPP_FGA"] - valid_opp["OPP_OREB"] + valid_opp["OPP_TOV"] + 0.44 * valid_opp["OPP_FTA"]).sum()
-        opp_pts = valid_opp["OPP_PTS"].sum()
-        result["team_drtg"] = 100 * opp_pts / opp_poss if opp_poss else None
-
-    if result["team_ortg"] is not None and result["team_drtg"] is not None:
-        result["team_net_rtg"] = result["team_ortg"] - result["team_drtg"]
 
     valid_mov = games_with_team.dropna(subset=["TEAM_PTS", "OPP_PTS"])
     if not valid_mov.empty:
         result["team_mov"] = (valid_mov["TEAM_PTS"] - valid_mov["OPP_PTS"]).mean()
 
-    # Whether these team numbers rest on rebuilt box-score lines. Read off
-    # `valid` (the possession subset), not valid_mov -- TEAM_PTS/OPP_PTS are
-    # present in the official logs for every season back to 1946, so MOV is
-    # never an estimate even when everything around it is, and table.py
-    # deliberately leaves that row unmarked.
-    result["estimated"] = _any_estimated(valid)
+    both = games_with_team.dropna(subset=[
+        f"{side}_{c}" for side in ("TEAM", "OPP") for c in ("PTS", "FGA", "OREB", "FTA", "TOV")
+    ])
+    if both.empty:
+        return result if result["team_mov"] is not None else None
+    n = len(both)
+    team_poss, opp_poss = possessions(both, "TEAM"), possessions(both, "OPP")
+    team_pts = both["TEAM_PTS"].sum()
+    result["team_pts_per_game"] = team_pts / n
+    result["team_poss_per_game"] = team_poss / n
+    result["team_ortg"] = 100 * team_pts / team_poss if team_poss else None
+    result["team_drtg"] = 100 * both["OPP_PTS"].sum() / opp_poss if opp_poss else None
+    if result["team_ortg"] is not None and result["team_drtg"] is not None:
+        result["team_net_rtg"] = result["team_ortg"] - result["team_drtg"]
+    result["coverage"] = (n, len(games_with_team))
+    # Whether these numbers rest on rebuilt box-score lines -- never MOV,
+    # which table.py deliberately leaves unmarked.
+    result["estimated"] = _any_estimated(both)
 
-    pace_cols = ["TEAM_MIN", "TEAM_FGA", "TEAM_OREB", "TEAM_FTA", "TEAM_TOV",
-                 "OPP_FGA", "OPP_OREB", "OPP_FTA", "OPP_TOV"]
-    valid_pace = games_with_team.dropna(subset=pace_cols)
-    if not valid_pace.empty:
-        team_poss_p = (valid_pace["TEAM_FGA"] - valid_pace["TEAM_OREB"] + valid_pace["TEAM_TOV"]
-                       + 0.44 * valid_pace["TEAM_FTA"]).sum()
-        opp_poss_p = (valid_pace["OPP_FGA"] - valid_pace["OPP_OREB"] + valid_pace["OPP_TOV"]
-                      + 0.44 * valid_pace["OPP_FTA"]).sum()
-        team_min_p = valid_pace["TEAM_MIN"].sum()
-        if team_min_p:
-            result["team_pace"] = game_minutes * ((team_poss_p + opp_poss_p) / (2 * (team_min_p / 5)))
-
+    timed = both.dropna(subset=["TEAM_MIN"])
+    team_min = timed["TEAM_MIN"].sum()
+    if team_min:
+        result["team_pace"] = game_minutes * (
+            (possessions(timed, "TEAM") + possessions(timed, "OPP")) / (2 * (team_min / 5)))
     return result
 
 
@@ -395,8 +399,42 @@ def _box_block(games: pd.DataFrame) -> dict:
     partial-coverage mark. Per-36 is the stat's per-game average over the
     minutes' -- the Per 36 preset's own formula -- so each half uses all the
     games that have it."""
-    gp = len(games)
-    b = _box.box_sums(games)
+    has_wl, has_pm = "WL" in games.columns, "PLUS_MINUS" in games.columns
+    return _box_block_from(
+        _box.box_sums(games),
+        gp=len(games),
+        wins=int((games["WL"] == "W").sum()) if has_wl else None,
+        losses=int((games["WL"] == "L").sum()) if has_wl else None,
+        # Plus-minus can be ~zero or negative, which makes CV% (std/mean) blow
+        # up or flip sign nonsensically -- so this is a raw std dev, not a %.
+        plus_minus=(
+            games["PLUS_MINUS"].mean(),
+            games["PLUS_MINUS"].std(ddof=1) if len(games) > 1 else None,
+            int(games["PLUS_MINUS"].notna().sum()),
+        ) if has_pm else (None, None, 0),
+    )
+
+
+def _box_blocks_by_game(games: pd.DataFrame) -> list[dict]:
+    """_box_block of each game (row) of `games` on its own, in row order --
+    built in one pass (box.box_sums_by_game), so a league table can rank
+    every game of a season by a box score stat in about a second."""
+    wl = games["WL"].tolist() if "WL" in games.columns else None
+    pm = games["PLUS_MINUS"].tolist() if "PLUS_MINUS" in games.columns else None
+    out = []
+    for i, b in enumerate(_box.box_sums_by_game(games)):
+        out.append(_box_block_from(
+            b, gp=1,
+            wins=int(wl[i] == "W") if wl is not None else None,
+            losses=int(wl[i] == "L") if wl is not None else None,
+            plus_minus=(pm[i], None, int(pd.notna(pm[i]))) if pm is not None else (None, None, 0),
+        ))
+    return out
+
+
+def _box_block_from(b: dict, gp: int, wins, losses, plus_minus: tuple) -> dict:
+    """_box_block from its gp games' box_sums, W/L and (plus-minus mean, std
+    dev, games recording it)."""
     per_game = _box.per_game(b)
     totals = {c: b["sums"][c] if b["counts"][c] else None for c in COUNTING_STATS}
     minutes_recorded = b["counts"]["MIN_NUM"]
@@ -414,17 +452,12 @@ def _box_block(games: pd.DataFrame) -> dict:
         **{key: n for key, (_, n) in b["matched"].items()},
     }
 
-    wins = int((games["WL"] == "W").sum()) if "WL" in games.columns else None
-    losses = int((games["WL"] == "L").sum()) if "WL" in games.columns else None
-
     # True shot attempts = FGA + .44*FTA ("usage without the turnovers"),
     # over the games with both recorded -- and, unlike usage%/USG Vol, no
     # team data needed.
     tsa_per_game = (tsa["FGA"] + 0.44 * tsa["FTA"]) / tsa_games if tsa_games else None
 
-    # Plus-minus can be ~zero or negative, which makes CV% (std/mean) blow up
-    # or flip sign nonsensically -- so this is a raw std dev, not a %.
-    plus_minus_std = games["PLUS_MINUS"].std(ddof=1) if "PLUS_MINUS" in games.columns and gp > 1 else None
+    plus_minus_mean, plus_minus_std, plus_minus_recorded = plus_minus
 
     return {
         "games": gp,
@@ -438,14 +471,12 @@ def _box_block(games: pd.DataFrame) -> dict:
         "shooting": shooting,
         "tsa_per_game": tsa_per_game,
         "coverage": coverage,
-        "plus_minus_per_game": games["PLUS_MINUS"].mean() if "PLUS_MINUS" in games.columns else None,
+        "plus_minus_per_game": plus_minus_mean,
         "plus_minus_std": plus_minus_std,
         # Plus-minus isn't recorded before NBA 1996-97 / WNBA 2008, and both
         # numbers above skip those games -- (games with it, games) is what
         # lets the table mark a span whose +/- covers only part of its games.
-        "plus_minus_coverage": (
-            int(games["PLUS_MINUS"].notna().sum()) if "PLUS_MINUS" in games.columns else 0, gp,
-        ),
+        "plus_minus_coverage": (plus_minus_recorded, gp),
     }
 
 
@@ -553,6 +584,145 @@ def _regular_season_seed(store: NBADataStore, games: pd.DataFrame) -> float | No
     return sum(seeds) / len(seeds) if seeds else None
 
 
+def _compute_bio(store: NBADataStore, games: pd.DataFrame, season_type: str) -> dict | None:
+    """
+    Age, size and position over these games (see NBADataStore.game_bio):
+    - age: average exact age on game day across the games, so a span reads
+      as how old the player was over the games it's built from.
+    - height, weight: the listed ones (a single value per player).
+    - pos: % of minutes at each position, weighted by minutes over the games
+      that have an estimate (NBA 1996-97 on); "pos_coverage" is (those
+      games, all games), for the partial-coverage footnote.
+    A duo gets the average of its two players. None for a league without
+    bios. bio_blocks() is the same for many single players at once.
+    """
+    if games.empty or store.player_bio() is None:
+        return None
+    if "B_PLAYER_ID" in games.columns:
+        halves = [("A_PLAYER_ID", "A_MIN_NUM"), ("B_PLAYER_ID", "B_MIN_NUM")]
+    else:
+        halves = [("PLAYER_ID", "MIN_NUM")]
+    ages, heights, weights, mixes = [], [], [], []
+    has_pos = pd.Series(True, index=games.index)
+    for id_col, min_col in halves:
+        bio = store.game_bio(games, season_type, id_col)
+        ages.append(bio["AGE"].mean())
+        heights.append(bio["HEIGHT_IN"].mean())
+        weights.append(bio["WEIGHT_LB"].mean())
+        minutes = games[min_col]
+        known = bio[POSITION_COLS].notna().all(axis=1)
+        has_pos &= known
+        weighted = known & (minutes > 0)
+        total = minutes[weighted].sum()
+        mixes.append(bio.loc[weighted, POSITION_COLS].mul(minutes[weighted], axis=0).sum() / total
+                     if total > 0 else None)
+
+    def both(values):
+        values = [v for v in values if v is not None and pd.notna(v)]
+        return sum(values) / len(values) if len(values) == len(halves) else None
+
+    pos = {p: both([None if m is None else m[c] for m in mixes]) for p, c in zip(POSITIONS, POSITION_COLS)}
+    return {
+        "age": both(ages), "height": both(heights), "weight": both(weights),
+        "pos": pos, "pos_coverage": (int(has_pos.sum()), len(games)),
+    }
+
+
+def bio_blocks(store: NBADataStore, groups: Mapping, season_type: str) -> dict:
+    """{key: _compute_bio of that player's games} for {key: games} of
+    single players -- a league table's rows -- in one game_bio lookup and
+    one groupby instead of one of each per row."""
+    if not groups or store.player_bio() is None:
+        return {key: None for key in groups}
+    frames = list(groups.values())
+    everything = pd.concat(frames, ignore_index=True)
+    bio = store.game_bio(everything, season_type)
+    minutes = everything["MIN_NUM"]
+    known = bio[POSITION_COLS].notna().all(axis=1)
+    weight = minutes.where(known & (minutes > 0), 0.0)
+    parts = pd.DataFrame({
+        "row": [i for i, f in enumerate(frames) for _ in range(len(f))],
+        "age": bio["AGE"], "height": bio["HEIGHT_IN"], "weight": bio["WEIGHT_LB"],
+        "known": known, "minutes": weight,
+        **{c: bio[c].fillna(0.0) * weight for c in POSITION_COLS},
+    })
+    agg = parts.groupby("row").agg(
+        age=("age", "mean"), height=("height", "mean"), weight=("weight", "mean"),
+        n_pos=("known", "sum"), n=("age", "size"), minutes=("minutes", "sum"),
+        **{c: (c, "sum") for c in POSITION_COLS},
+    )
+
+    def value(v):
+        return None if pd.isna(v) else float(v)
+
+    out = {}
+    for key, r in zip(groups, agg.itertuples()):
+        mins = r.minutes
+        out[key] = {
+            "age": value(r.age), "height": value(r.height), "weight": value(r.weight),
+            "pos": {p: (getattr(r, c) / mins if mins > 0 else None) for p, c in zip(POSITIONS, POSITION_COLS)},
+            "pos_coverage": (int(r.n_pos), int(r.n)),
+        }
+    return out
+
+
+def _bio_blocks_by_game(store: NBADataStore, games: pd.DataFrame, season_type: str) -> list[dict]:
+    """_compute_bio of each game (row) of `games` on its own, in row order,
+    as {"bio": ...} -- built from one game_bio lookup, the way
+    _box_blocks_by_game is from one pass over the box scores."""
+    if games.empty or store.player_bio() is None:
+        return [{"bio": None} for _ in range(len(games))]
+    bio = store.game_bio(games, season_type)
+    known = bio[POSITION_COLS].notna().all(axis=1).tolist()
+    cols = {c: bio[c].tolist() for c in ["AGE", "HEIGHT_IN", "WEIGHT_LB", *POSITION_COLS]}
+
+    def value(v):
+        return None if pd.isna(v) else float(v)
+
+    return [{"bio": {
+        "age": value(cols["AGE"][i]), "height": value(cols["HEIGHT_IN"][i]), "weight": value(cols["WEIGHT_LB"][i]),
+        "pos": {p: value(cols[c][i]) for p, c in zip(POSITIONS, POSITION_COLS)},
+        "pos_coverage": (int(known[i]), 1),
+    }} for i in range(len(games))]
+
+
+def span_season_ages(span: PlayerSpan | DuoSpan, store: NBADataStore, seasons: list[int]) -> dict[int, float]:
+    """{season: age} for the span's seasons that have one -- season age in
+    whole years on February 1 (NBADataStore.season_age); a duo's is the
+    average of its two players'."""
+    s = pd.Series(seasons, dtype="int64")
+    ages = [store.season_age(pd.Series(pid, index=s.index), s) for pid in span.player_ids]
+    age = sum(ages) / len(ages)
+    return {int(season): float(a) for season, a in zip(s, age) if pd.notna(a)}
+
+
+def same_age_seasons(
+    spans: list, stores: list[NBADataStore], seasons: list[list[int] | None],
+) -> tuple[list[list[int]], tuple[float, float] | None]:
+    """
+    "Same ages only": each span's seasons narrowed to the season ages every
+    span covers -- from the oldest of their youngest seasons to the youngest
+    of their oldest -- so a 22-year-old's career next to a veteran's keeps
+    only the veteran's seasons at 19-22. Seasons in a gap inside the window
+    (a season lost to injury) just aren't there; nothing is padded.
+
+    seasons: each span's seasons so far (after season qualifiers), None for
+    all of span.seasons. Returns (the narrowed seasons, the age window --
+    None when the spans share no ages). A span without birthdates (WNBA)
+    keeps no seasons: it can't be placed in the window, and a blank never
+    passes a filter here.
+    """
+    by_span = [span_season_ages(span, store, chosen if chosen is not None else span.seasons)
+               for span, store, chosen in zip(spans, stores, seasons)]
+    dated = [ages for ages in by_span if ages]
+    if not dated:
+        return [[] for _ in spans], None
+    low, high = max(min(a.values()) for a in dated), min(max(a.values()) for a in dated)
+    if low > high:
+        return [[] for _ in spans], None
+    return [sorted(s for s, age in ages.items() if low <= age <= high) for ages in by_span], (low, high)
+
+
 def span_games(span: PlayerSpan | DuoSpan, store: NBADataStore, season_type: str) -> pd.DataFrame:
     """Every game a span's numbers come from, before any game filter: one
     player's games, a duo's shared games, or either one narrowed to the
@@ -637,6 +807,8 @@ def aggregate_span(
             result["regular"]["win_shares"] = compute_win_shares(
                 reg_games, store, "regular", full_team_seasons=not narrowed("regular")
             )
+            result["regular"]["awards"] = award_block(store, span.player_ids, reg_games)
+            result["regular"]["bio"] = _compute_bio(store, reg_games, "regular")
     if span.include_playoffs:
         po_games, po_total = _filtered_games(span, store, "playoffs", game_filter, keep_ids, seasons)
         result["filter_counts"]["playoffs"] = (len(po_games), po_total)
@@ -649,6 +821,9 @@ def aggregate_span(
             result["playoffs"]["win_shares"] = compute_win_shares(
                 po_games, store, "playoffs", full_team_seasons=not narrowed("playoffs")
             )
+            # Season awards, the regular-season MVP included -- see awards.py.
+            result["playoffs"]["awards"] = award_block(store, span.player_ids, po_games)
+            result["playoffs"]["bio"] = _compute_bio(store, po_games, "playoffs")
             if narrowed("playoffs"):
                 records = _playoffs.compute_series_records(store, po_games, wl_from_player_games=True)
                 records = [r for r in records if r["player_played"]]
@@ -697,6 +872,8 @@ def aggregate_duo_span(
             result["regular"]["league"] = _league_averages(store, reg_games, "regular")
             # A duo's team context is the games they shared, never the full season.
             result["regular"]["win_shares"] = compute_win_shares(reg_games, store, "regular")
+            result["regular"]["awards"] = award_block(store, duo.player_ids, reg_games)
+            result["regular"]["bio"] = _compute_bio(store, reg_games, "regular")
     if duo.include_playoffs:
         po_games, po_total = _filtered_games(duo, store, "playoffs", game_filter, keep_ids, seasons)
         result["filter_counts"]["playoffs"] = (len(po_games), po_total)
@@ -707,6 +884,8 @@ def aggregate_duo_span(
             )
             result["playoffs"]["league"] = _league_averages(store, po_games, "playoffs")
             result["playoffs"]["win_shares"] = compute_win_shares(po_games, store, "playoffs")
+            result["playoffs"]["awards"] = award_block(store, duo.player_ids, po_games)
+            result["playoffs"]["bio"] = _compute_bio(store, po_games, "playoffs")
             records = _playoffs.compute_series_records(store, po_games, wl_from_player_games=True)
             if narrowed("playoffs"):
                 records = [r for r in records if r["player_played"]]
@@ -763,7 +942,10 @@ def compare_spans(
 
     game_filter: optional filters.GameFilter applied to every span's games
     before anything is computed. For a head-to-head pair, both sides keep
-    the same games (see _head_to_head_keep_ids).
+    the same games (see _head_to_head_keep_ids). Its same_ages switch
+    narrows every span to the season ages they all cover (same_age_seasons)
+    after the season qualifiers -- not for a head-to-head pair, whose games
+    are already the same ones.
     """
     def store_for(span):
         return store[span.league] if isinstance(store, Mapping) else store
@@ -778,6 +960,10 @@ def compare_spans(
             shared = sorted(set(seasons[0]) & set(seasons[1]))
             seasons = [shared, shared]
 
+    age_window = None
+    if game_filter is not None and game_filter.same_ages and len(spans) > 1 and not h2h_pair:
+        seasons, age_window = same_age_seasons(spans, [store_for(s) for s in spans], seasons)
+
     keep_ids = [None] * len(spans)
     if game_filter is not None and game_filter.filters_games and h2h_pair:
         narrowed_spans = [
@@ -791,16 +977,19 @@ def compare_spans(
         (aggregate_duo_span if isinstance(s, DuoSpan) else aggregate_span)(s, store_for(s), game_filter, ids, q)
         for s, ids, q in zip(spans, keep_ids, seasons)
     ]
-    return ComparisonResult(aggregates)
+    return ComparisonResult(aggregates, age_window)
 
 
 class ComparisonResult:
     """
     Wraps the raw per-span aggregates and exposes convenient tabular views.
+    age_window: (youngest, oldest) season age kept by "Same ages only", or
+    None when it's off or the spans share no ages.
     """
 
-    def __init__(self, aggregates: list[dict]):
+    def __init__(self, aggregates: list[dict], age_window: tuple[float, float] | None = None):
         self.aggregates = aggregates
+        self.age_window = age_window
 
     def wide_table(self, season_type: str = "regular", stat_group: str = "per_game") -> pd.DataFrame:
         """

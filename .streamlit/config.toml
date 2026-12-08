@@ -1,0 +1,4 @@
+[server]
+# A full season of play-by-play (the "Import play-by-play" sidebar section)
+# runs ~260 MB as CSV -- past Streamlit's 200 MB default.
+maxUploadSize = 1024

@@ -9,8 +9,8 @@ from __future__ import annotations
 import html
 import pandas as pd
 from .compare import ComparisonResult
+from .awards import AWARDS, VOTED_AWARDS, TEAM_AWARDS
 from .data import TEAM_BOX_STATS
-from .models import DuoSpan
 
 # label -> (getter(stat_block) -> value, display format, lower_is_better)
 # A dict (not a list) so the UI can let the user pick + reorder a subset by
@@ -177,6 +177,43 @@ for _label, _key in _LEAGUE_KEYS.items():
     )
 NEUTRAL_PREFIX = "Lg "
 
+# Awards (awards.py): looked up for the seasons the span's games cover, in
+# the playoff table as well as the regular-season one. Every award gets its
+# count ("MVP", "All-NBA"); voted awards and team selections their vote
+# share summed over the seasons (Basketball-Reference's "MVP shares"); voted
+# awards also the first-place share and best finish, team selections their
+# 1st-team count. Shares rather than raw points or vote counts, which can't
+# be compared across years of different voter counts and ballots.
+_AWARD_KEYS = {}
+for _award in AWARDS:
+    _AWARD_KEYS[_award] = (_award, "won", "{:.0f}", False)
+    if _award in TEAM_AWARDS:
+        _AWARD_KEYS[f"{_award} 1st"] = (_award, "first_team", "{:.0f}", False)
+    if _award in VOTED_AWARDS or _award in TEAM_AWARDS:
+        _AWARD_KEYS[f"{_award} Shares"] = (_award, "shares", "{:.3f}", False)
+    if _award in VOTED_AWARDS:
+        _AWARD_KEYS[f"{_award} 1st Shares"] = (_award, "first_shares", "{:.3f}", False)
+        _AWARD_KEYS[f"{_award} Best Finish"] = (_award, "best_rank", "{:.0f}", True)
+for _label, (_award, _field, _fmt, _lower) in _AWARD_KEYS.items():
+    STAT_DEFS[_label] = (
+        lambda b, award=_award, field=_field: (((b.get("awards") or {}).get(award)) or {}).get(field),
+        _fmt, _lower,
+    )
+
+# Age, size and position (compare._compute_bio; NBA only). Age is the
+# average exact age over the span's games; height and weight the listed
+# ones; the position rows the share of minutes at each, from Basketball-
+# Reference's play-by-play estimates (1996-97 on), weighted by minutes. A
+# duo's are its two players' averages. Never highlighted: being older or
+# taller isn't doing better.
+_POSITION_LABELS = {f"{p}%": p for p in ("PG", "SG", "SF", "PF", "C")}
+STAT_DEFS["Age"] = (lambda b: (b.get("bio") or {}).get("age"), "{:.1f}", False)
+STAT_DEFS["Height"] = (lambda b: (b.get("bio") or {}).get("height"), "{:.0f}", False)
+STAT_DEFS["Weight"] = (lambda b: (b.get("bio") or {}).get("weight"), "{:.0f}", False)
+for _label, _pos in _POSITION_LABELS.items():
+    STAT_DEFS[_label] = (lambda b, pos=_pos: ((b.get("bio") or {}).get("pos") or {}).get(pos), "{:.0f}", False)
+NEUTRAL_LABELS = {"Age", "Height", "Weight", *_POSITION_LABELS}
+
 # Which part of the stat block each row reads -- its "family". League mode
 # (league.py) computes one family at a time for every player, only the
 # families the chosen rows need, and prices each one so a slow family is
@@ -205,6 +242,8 @@ STAT_FAMILY = {
     **{label: "percentiles" for label in STAT_DEFS if label.endswith(" %ile")},
     **{label: "team_box" for label in _TEAM_BOX_KEYS},
     **{label: "league" for label in _LEAGUE_KEYS},
+    **{label: "awards" for label in _AWARD_KEYS},
+    **{label: "bio" for label in NEUTRAL_LABELS},
 }
 _unfiled = set(STAT_DEFS) ^ set(STAT_FAMILY)
 if _unfiled:
@@ -290,8 +329,21 @@ PARTIAL_BOX_NOTE = (
     "makes and attempts. Basketball-Reference's season pages use the official season totals "
     "instead, so expect small differences:"
 )
+PARTIAL_TEAM = "partial_team"
+PARTIAL_TEAM_NOTE = (
+    "Team ratings need both teams' full box lines -- turnovers and offensive rebounds, missing "
+    "before 1977-78 and rebuilt from the player logs for only some games through 1984 -- so ORtg, "
+    "DRtg, Net Rtg, pace and Poss/G all count only the games that have both (MOV counts every "
+    "game, so it can tell a different story):"
+)
+PARTIAL_POS = "partial_pos"
+PARTIAL_POS_NOTE = (
+    "Position shares are Basketball-Reference's estimates from play-by-play, which the NBA has "
+    "only from 1996-97 -- so for a span reaching earlier they cover only the games since:"
+)
 FOOTNOTES = {
     ESTIMATED: ESTIMATED_NOTE, PARTIAL: PARTIAL_NOTE, PARTIAL_WS: PARTIAL_WS_NOTE, PARTIAL_BOX: PARTIAL_BOX_NOTE,
+    PARTIAL_TEAM: PARTIAL_TEAM_NOTE, PARTIAL_POS: PARTIAL_POS_NOTE,
 }
 
 # Small and faint, so a footnote number beside a stat reads as a marker and
@@ -317,6 +369,9 @@ PARTIAL_SOURCES = {
     "OWS": (PARTIAL_WS, _ws_coverage),
     "DWS": (PARTIAL_WS, _ws_coverage),
     "WS/48": (PARTIAL_WS, _ws_coverage),
+    **{label: (PARTIAL_POS, lambda b: (b.get("bio") or {}).get("pos_coverage")) for label in _POSITION_LABELS},
+    **{label: (PARTIAL_TEAM, lambda b: (b.get("team") or {}).get("coverage"))
+       for label in ("Team Poss/G", "Team Pace", "Team ORtg", "Team DRtg", "Net Rtg")},
     **{label: (PARTIAL_BOX, _box_coverage(key)) for label, key in (
         ("MIN/G", "MIN"), ("TSA/G", "TSA"),
         ("FG%", "FG_PCT"), ("3P%", "FG3_PCT"), ("FT%", "FT_PCT"), ("eFG%", "EFG_PCT"), ("TS%", "TS_PCT"),
@@ -504,8 +559,9 @@ def render_stat_table_html(
         numeric = values.dropna()
         best = None
         worst = None
-        # League-average rows are context, not a contest -- see _LEAGUE_KEYS.
-        if len(numeric) > 1 and not row_label.startswith(NEUTRAL_PREFIX):
+        # League-average rows are context, not a contest -- see _LEAGUE_KEYS --
+        # and so are age, size and position.
+        if len(numeric) > 1 and not row_label.startswith(NEUTRAL_PREFIX) and row_label not in NEUTRAL_LABELS:
             best = numeric.min() if row_label in lower_is_better else numeric.max()
         if len(numeric) >= 3 and best is not None:
             worst = numeric.max() if row_label in lower_is_better else numeric.min()
@@ -564,53 +620,3 @@ def render_stat_table_html(
       {note_html}
     </div>
     """
-
-
-def _sum_accolade_blocks(a: dict, b: dict) -> dict:
-    """Combine two players' accolades.block() dicts into one, for a duo --
-    scalar counts add, tier-count dicts (all_nba/all_defense) merge by key."""
-    all_nba = dict(a["all_nba"])
-    for k, v in b["all_nba"].items():
-        all_nba[k] = all_nba.get(k, 0) + v
-    all_defense = dict(a["all_defense"])
-    for k, v in b["all_defense"].items():
-        all_defense[k] = all_defense.get(k, 0) + v
-    return {
-        "all_star": a["all_star"] + b["all_star"],
-        "all_nba": all_nba,
-        "all_defense": all_defense,
-        "mvp_shares": a["mvp_shares"] + b["mvp_shares"],
-        "championships": a["championships"] + b["championships"],
-        "finals_mvp": a["finals_mvp"] + b["finals_mvp"],
-    }
-
-
-def build_awards_table(spans, accolade_store) -> pd.DataFrame | None:
-    """
-    Not used by the app yet -- kept for the planned awards table (see
-    accolades.py). Returns None if the accolade store has no data loaded
-    (default state -- see accolades.py for how to wire in a real source). Awards are
-    season-level, not game-level, data -- so a DuoSpan's row is simply both
-    players' individual awards summed over the span's seasons, not scoped
-    to games they shared as teammates the way the box-score stats are.
-    """
-    if accolade_store is None or accolade_store.df.empty:
-        return None
-    data = {}
-    for span in spans:
-        if isinstance(span, DuoSpan):
-            block = _sum_accolade_blocks(
-                accolade_store.block(span.player_a_id, span.seasons),
-                accolade_store.block(span.player_b_id, span.seasons),
-            )
-        else:
-            block = accolade_store.block(span.player_id, span.seasons)
-        data[span.label] = {
-            "All-Star": block["all_star"],
-            "All-NBA": sum(block["all_nba"].values()) if block["all_nba"] else 0,
-            "All-Defense": sum(block["all_defense"].values()) if block["all_defense"] else 0,
-            "MVP shares": round(block["mvp_shares"], 2),
-            "Championships": block["championships"],
-            "Finals MVP": block["finals_mvp"],
-        }
-    return pd.DataFrame(data)

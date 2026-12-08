@@ -10,6 +10,7 @@ FANTASY_PTS, VIDEO_AVAILABLE
 """
 from __future__ import annotations
 from functools import partial
+from pathlib import Path
 from typing import Callable, Union
 
 import pandas as pd
@@ -47,18 +48,32 @@ ROSTER_MINUTES_TOLERANCE = 5.0
 # TEAM_ID but don't represent meaningful shared floor time.
 DUO_MIN_MINUTES = 10.0
 
-# Leagues whose official team logs need _repair_team_lines. The WNBA's
+# Leagues whose official team logs need _repair_team_minutes. The WNBA's
 # team logs carry MIN = 0 for every game 1997-2003 and scrambled values
-# through 2004, and TOV = 0 for every game of 1997, 2000 and 2003 -- zeros
-# standing in for "not recorded", while the player logs are complete. The NBA's team MIN gaps are all
-# pre-1964, before turnovers were recorded, so nothing that divides by team
-# minutes (USG%, per-100, pace -- all need TOV) can use those games anyway.
+# through 2004, while the player logs are complete. The NBA's team MIN gaps
+# are all pre-1964, before turnovers were recorded, so nothing that divides
+# by team minutes (USG%, per-100, pace -- all need TOV) can use those games
+# anyway. (Zeros standing in for other unrecorded stats are blanked for
+# every league -- see _blank_unrecorded_team_zeros.)
 REPAIR_TEAM_MINUTES_LEAGUES = {"WNBA"}
 
 # Same idea for head-to-head: both players must log at least this many
 # minutes, on OPPOSITE teams, for a game to count as them "playing against
 # each other" -- a 3-minute cameo before an ankle roll isn't a matchup.
 H2H_MIN_MINUTES = 10.0
+
+# Player bio and position columns a game row can be given (game_bio):
+# AGE is exact age on game day in years; the *_PCT columns are the player's
+# share of minutes at each position that season with that team, 0-100, from
+# Basketball-Reference's play-by-play estimates -- 1996-97 on only.
+POSITIONS = ("PG", "SG", "SF", "PF", "C")
+POSITION_COLS = [f"{p}_PCT" for p in POSITIONS]
+BIO_COLS = ["AGE", "HEIGHT_IN", "WEIGHT_LB", *POSITION_COLS]
+DAYS_PER_YEAR = 365.2425
+
+
+def _resolve(source: PathSource) -> str:
+    return source() if callable(source) else source
 
 
 def _to_minutes(min_col: pd.Series) -> pd.Series:
@@ -168,16 +183,35 @@ def _blank_unrecorded_minutes(players: pd.DataFrame, game_minutes: float) -> pd.
     return players
 
 
-def _repair_team_lines(team: pd.DataFrame, players: pd.DataFrame, game_minutes: float) -> pd.DataFrame:
+def _blank_unrecorded_team_zeros(team: pd.DataFrame) -> pd.DataFrame:
     """
-    Two fixes for team logs that record "missing" as zero.
+    Team logs that record "not recorded" as zero, in every league: the WNBA's
+    TOV for every game of 1997, 2000 and 2003, and 22 NBA 1960-61 lines
+    carrying OREB, STL, BLK and TOV -- none tracked until the 1970s -- all
+    as 0 (and some REB and PF too). Left as zeros they read as real: those
+    1960-61 lines shrank possessions enough that the Knicks' season ORtg/DRtg,
+    resting on the one such game they played, came out 97.7/77.9 -- a +19.9
+    Net Rtg for a team outscored by 6.4 a game.
 
-    TOV = 0 becomes NaN: no team has ever played a turnover-free game, so a
-    zero is a blank, and a blank is what _fill_missing_team_stats rebuilds
-    from the player logs (and asterisks as an estimate). Left as a zero it
-    would silently shrink every possession count built on it.
+    - TOV, REB or PF = 0 becomes NaN: no team has played a game without a
+      turnover, a rebound or a foul. A blank TOV is what
+      _fill_missing_team_stats rebuilds from the player logs (and
+      asterisks as an estimate).
+    - OREB, STL and BLK = 0 become NaN in a line where all three are 0 and
+      so is TOV: a real game can lack one of them, never all four.
+    """
+    team = team.copy()
+    untracked = (team["TOV"] == 0) & (team["OREB"] == 0) & (team["STL"] == 0) & (team["BLK"] == 0)
+    for col in ("OREB", "STL", "BLK"):
+        team[col] = team[col].where(~untracked)
+    for col in ("TOV", "REB", "PF"):
+        team[col] = team[col].where(team[col] != 0)
+    return team
 
-    MIN: replace a team's MIN_NUM with its players' summed minutes wherever the
+
+def _repair_team_minutes(team: pd.DataFrame, players: pd.DataFrame, game_minutes: float) -> pd.DataFrame:
+    """
+    Replace a team's MIN_NUM with its players' summed minutes wherever the
     official value falls short of a full game (5 * game_minutes, less
     ROSTER_MINUTES_TOLERANCE) but the player rows add up to at least one --
     the summed-minutes total is itself the proof the roster is complete, the
@@ -188,10 +222,28 @@ def _repair_team_lines(team: pd.DataFrame, players: pd.DataFrame, game_minutes: 
     full_game = 5 * game_minutes - ROSTER_MINUTES_TOLERANCE
     summed = players.groupby(["GAME_ID", "TEAM_ID"])["MIN_NUM"].sum().rename("_player_min")
     out = team.join(summed, on=["GAME_ID", "TEAM_ID"])
-    out["TOV"] = out["TOV"].where(out["TOV"] != 0)
     fix = (out["MIN_NUM"] < full_game) & (out["_player_min"] >= full_game)
     out.loc[fix, "MIN_NUM"] = out.loc[fix, "_player_min"]
     return out.drop(columns="_player_min")
+
+
+def _with_imported(df: pd.DataFrame, imported: pd.DataFrame) -> pd.DataFrame:
+    """
+    The dataset's rows plus the imported games it doesn't have (see
+    pbp_import.py) -- a game the dataset has is always read from it, so
+    pushing a season makes its official box scores take over. Imported rows
+    take the dataset's player and team names wherever it knows the ID: the
+    play-by-play only has initials ("J. Tatum") and abbreviations, and a
+    player listed under two names would show up twice in the search.
+    """
+    new = imported[~imported["GAME_ID"].isin(df["GAME_ID"])].copy()
+    if new.empty:
+        return df
+    for id_col, name_col in (("PLAYER_ID", "PLAYER_NAME"), ("TEAM_ID", "TEAM_NAME")):
+        if name_col in new.columns:
+            known = df.drop_duplicates(id_col, keep="last").set_index(id_col)[name_col]
+            new[name_col] = new[id_col].map(known).fillna(new[name_col])
+    return pd.concat([df, new[[c for c in df.columns if c in new.columns]]], ignore_index=True)
 
 
 class NBADataStore:
@@ -219,9 +271,16 @@ class NBADataStore:
         team_regular_path: PathSource = "nba_team_gamelogs.parquet",
         team_playoff_path: PathSource = "nba_team_playoffs_gamelogs.parquet",
         league: str = "NBA",
+        awards_path: PathSource | None = None,
+        imported_paths: dict[str, Path] | None = None,
+        bio_path: PathSource | None = None,
+        positions_path: PathSource | None = None,
     ):
         from . import config
         self.league = league
+        # Dataset key -> a file of games imported from play-by-play (see
+        # pbp_import.py), added to that dataset's games on load.
+        self._imported_paths = imported_paths or {}
         # Regulation length of one game, in minutes -- pace is per this.
         self.game_minutes = config.GAME_MINUTES[league]
         self._paths: dict[str, PathSource] = {
@@ -230,6 +289,12 @@ class NBADataStore:
             "team_regular": team_regular_path,
             "team_playoffs": team_playoff_path,
         }
+        # None for a league without award voting (config.LEAGUE_ONLY).
+        self._awards_path = awards_path
+        self._awards = None
+        # None for a league without player bios / positions (config.LEAGUE_ONLY).
+        self._bio_path = bio_path
+        self._positions_path = positions_path
         self._cache: dict[str, pd.DataFrame] = {}
 
     @classmethod
@@ -246,21 +311,129 @@ class NBADataStore:
             team_regular_path=partial(config.resolve, "team_regular", league),
             team_playoff_path=partial(config.resolve, "team_playoffs", league),
             league=league,
+            awards_path=partial(config.resolve, "awards", league) if config.has_dataset("awards", league) else None,
+            imported_paths={key: config.imported_path(key, league) for key in config.IMPORTABLE},
+            bio_path=partial(config.resolve, "players", league) if config.has_dataset("players", league) else None,
+            positions_path=(partial(config.resolve, "player_positions", league)
+                            if config.has_dataset("player_positions", league) else None),
         )
 
     def _load(self, key: str) -> pd.DataFrame:
         if key not in self._cache:
-            source = self._paths[key]
-            if callable(source):
-                source = source()
-            df = _prep(pd.read_parquet(source))
+            df = pd.read_parquet(_resolve(self._paths[key]))
+            imported = self._imported_paths.get(key)
+            if imported is not None and imported.exists():
+                df = _with_imported(df, pd.read_parquet(imported))
+            df = _prep(df)
             if not key.startswith("team_"):
                 df = _blank_unrecorded_minutes(df, self.game_minutes)
+            if key.startswith("team_"):
+                df = _blank_unrecorded_team_zeros(df)
             if key.startswith("team_") and self.league in REPAIR_TEAM_MINUTES_LEAGUES:
                 players = self._load(key.removeprefix("team_"))
-                df = _repair_team_lines(df, players, self.game_minutes)
+                df = _repair_team_minutes(df, players, self.game_minutes)
             self._cache[key] = df
         return self._cache[key]
+
+    def award_votes(self) -> "AwardVotes | None":
+        """The players' award voting (see awards.py), loaded on first use --
+        or None for a league the dataset has no award voting for."""
+        if self._awards is None and self._awards_path is not None:
+            from .awards import AwardVotes
+            self._awards = AwardVotes(pd.read_parquet(_resolve(self._awards_path)))
+        return self._awards
+
+    # ---------- player bios and positions ----------
+    # Built from Basketball-Reference by scripts/build_player_bio.py. Each
+    # file is read on first use only, so a session that never asks about
+    # age, size or position never downloads them.
+
+    def player_bio(self) -> pd.DataFrame | None:
+        """BIRTHDATE, HEIGHT_IN, WEIGHT_LB, POS (career listed position,
+        "F-C" style) and the rest of the players file, indexed by PLAYER_ID
+        -- or None for a league the dataset has no bios for."""
+        if self._bio_path is None:
+            return None
+        if "bio" not in self._cache:
+            df = pd.read_parquet(_resolve(self._bio_path))
+            self._cache["bio"] = df.drop_duplicates("PLAYER_ID").set_index("PLAYER_ID")
+        return self._cache["bio"]
+
+    def player_positions(self, season_type: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+        """(team rows, season rows) of the positions file for one season
+        type, or None for a league without it. Team rows are indexed by
+        (PLAYER_ID, SEASON, TEAM_ABBREVIATION), season rows by (PLAYER_ID,
+        SEASON) -- a traded player's season total, everyone else's one team
+        row. Both carry the *_PCT columns as 0-100 (blank before 1996-97)
+        and SEASON_POS, BBRef's one-word position for that season."""
+        if self._positions_path is None:
+            return None
+        key = f"positions_{season_type}"
+        if key not in self._cache:
+            if "positions" not in self._cache:
+                self._cache["positions"] = pd.read_parquet(_resolve(self._positions_path))
+            df = self._cache["positions"]
+            df = df[(df["SEASON_TYPE"] == season_type) & df["PLAYER_ID"].notna()].copy()
+            df["PLAYER_ID"] = df["PLAYER_ID"].astype("int64")
+            df[POSITION_COLS] = df[POSITION_COLS] * 100
+            cols = POSITION_COLS + ["SEASON_POS"]
+            team = df[~df["IS_TOTAL"] & df["TEAM_ABBREVIATION"].notna()]
+            team = team.drop_duplicates(["PLAYER_ID", "SEASON", "TEAM_ABBREVIATION"])
+            totals = df[df["IS_TOTAL"]].drop_duplicates(["PLAYER_ID", "SEASON"])
+            traded = pd.MultiIndex.from_frame(totals[["PLAYER_ID", "SEASON"]])
+            single = team[~pd.MultiIndex.from_frame(team[["PLAYER_ID", "SEASON"]]).isin(traded)]
+            season = pd.concat([totals, single]).drop_duplicates(["PLAYER_ID", "SEASON"])
+            self._cache[key] = (
+                team.set_index(["PLAYER_ID", "SEASON", "TEAM_ABBREVIATION"])[cols],
+                season.set_index(["PLAYER_ID", "SEASON"])[cols],
+            )
+        return self._cache[key]
+
+    def game_bio(self, games: pd.DataFrame, season_type: str, id_col: str = "PLAYER_ID") -> pd.DataFrame:
+        """BIO_COLS for each row of `games`, aligned to its index, for the
+        player in `id_col`: age on game day, height, weight, and that
+        season's share of minutes at each position with that game's team
+        (the season total if BBRef has no row for the team). All blank for a
+        league without bios, and the position columns before 1996-97."""
+        out = pd.DataFrame(float("nan"), index=games.index, columns=BIO_COLS)
+        bio = self.player_bio()
+        if bio is None or games.empty:
+            return out
+        ids = games[id_col]
+        birth = ids.map(bio["BIRTHDATE"])
+        out["AGE"] = (pd.to_datetime(games["GAME_DATE"]) - birth).dt.days / DAYS_PER_YEAR
+        out["HEIGHT_IN"] = ids.map(bio["HEIGHT_IN"])
+        out["WEIGHT_LB"] = ids.map(bio["WEIGHT_LB"])
+        positions = self.player_positions(season_type)
+        if positions is not None:
+            team_rows, season_rows = positions
+            by_team = team_rows[POSITION_COLS].reindex(
+                pd.MultiIndex.from_arrays([ids, games["SEASON"], games["TEAM_ABBREVIATION"]])).to_numpy()
+            by_season = season_rows[POSITION_COLS].reindex(
+                pd.MultiIndex.from_arrays([ids, games["SEASON"]])).to_numpy()
+            missing = pd.isna(by_team).all(axis=1)
+            by_team[missing] = by_season[missing]
+            out[POSITION_COLS] = by_team
+        return out
+
+    def season_age(self, player_ids: pd.Series, seasons: pd.Series) -> pd.Series:
+        """Each player's age in each SEASON the way Basketball-Reference
+        gives it: whole years on February 1 of the season (2023-24 -> Feb 1,
+        2024). Blank without a birthdate, or for a league without bios."""
+        bio = self.player_bio()
+        if bio is None:
+            return pd.Series(float("nan"), index=player_ids.index)
+        birth = pd.to_datetime(player_ids.map(bio["BIRTHDATE"]))
+        after_feb_1 = (birth.dt.month > 2) | ((birth.dt.month == 2) & (birth.dt.day > 1))
+        return (seasons + 1 - birth.dt.year - after_feb_1.astype(int)).where(birth.notna())
+
+    def season_position_labels(self, season_type: str = "regular") -> pd.Series:
+        """BBRef's one-word position (PG ... C) per (PLAYER_ID, SEASON);
+        empty for a league without positions."""
+        positions = self.player_positions(season_type)
+        if positions is None:
+            return pd.Series(dtype=object)
+        return positions[1]["SEASON_POS"].replace("", None).dropna()
 
     def _reconstructed_team_lines(self, season_type: str) -> pd.DataFrame:
         """
@@ -510,6 +683,10 @@ class NBADataStore:
         for c in sum_cols:
             merged[f"A_{c}"] = merged[c]
             merged[f"B_{c}"] = merged[f"{c}_b"]
+        # Who each half is -- for anything read per player rather than off
+        # the combined line, like age and position (game_bio).
+        merged["A_PLAYER_ID"] = player_a_id
+        merged["B_PLAYER_ID"] = player_b_id
 
         for c in sum_cols:
             merged[c] = merged[c] + merged[f"{c}_b"]

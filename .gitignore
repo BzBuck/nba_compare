@@ -17,3 +17,9 @@ env/
 
 # Generated output
 parallel_coords_*.html
+
+# Data files staged here before going up to the Hugging Face dataset
+/*.parquet
+
+# Games imported from play-by-play in the app (kept on this machine)
+/imported/
