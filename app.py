@@ -24,7 +24,7 @@ from nba_compare.table import (
     build_stat_table, build_stat_flags, render_stat_table_html,
     formats_and_lower_is_better, STAT_DEFS, STAT_FAMILY, DEFAULT_STAT_LABELS,
 )
-from nba_compare.formulas import safe_eval, validate_formula, flatten_block_for_formula
+from nba_compare.formulas import safe_eval, validate_formula, flatten_block_for_formula, game_rows_for_formula
 from nba_compare.session_config import serialize_config, deserialize_config, ConfigError
 from nba_compare.presets import (
     BUILTIN_PRESETS, BUILTIN_PRESET_NAMES, DEFAULT_FORMULA_FMT,
@@ -717,6 +717,21 @@ st.sidebar.caption(
 )
 with st.sidebar.expander("Available variable names"):
     st.code(", ".join(STAT_DEFS), language=None)
+with st.sidebar.expander("Counting games: games(...)"):
+    st.markdown(
+        "`games(condition)` is the number of games that pass the condition, judged on each "
+        "game's own box score -- inside it, `PTS/G` is that game's points.\n\n"
+        "- `games(+/- > 0)` -- games with a positive plus-minus\n"
+        "- `games(PTS/G >= 30)` -- 30-point games\n"
+        "- `games(PTS/G >= 10 and TRB/G >= 10 and AST/G >= 10)` -- triple-doubles\n"
+        "- `games((PTS/G >= 10) + (TRB/G >= 10) + (AST/G >= 10) >= 2)` -- double-doubles "
+        "(a comparison counts as 1 or 0)\n"
+        "- `games(+/- > 0) / GP * 100` -- % of games with a positive plus-minus\n\n"
+        "Comparisons: `> >= < <= == !=`, combined with `and`, `or`, `not`. Only box score "
+        "stats (and `W`/`L`) work inside, since one game has no usage %, Win Shares, etc. "
+        "A game missing a stat the condition needs (+/- before 1996-97) isn't counted either "
+        "way -- so for a span reaching earlier, `GP` counts more games than `games(...)` judged."
+    )
 
 with st.sidebar.form("add_formula_form", clear_on_submit=True):
     new_label = st.text_input("Stat name", placeholder="Pts per Use")
@@ -782,7 +797,8 @@ if preset_formulas:
 combined_stat_defs = dict(STAT_DEFS)
 for f in st.session_state.custom_formulas:
     combined_stat_defs[f["label"]] = (
-        lambda block, expr=f["expr"]: safe_eval(expr, flatten_block_for_formula(block, STAT_DEFS)),
+        lambda block, expr=f["expr"]: safe_eval(
+            expr, flatten_block_for_formula(block, STAT_DEFS), game_rows_for_formula(block, STAT_DEFS)),
         f.get("fmt", DEFAULT_FORMULA_FMT),
         f.get("lower", False),
     )

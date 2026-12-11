@@ -384,6 +384,7 @@ def _stat_block(games: pd.DataFrame, game_minutes: float = 48) -> dict | None:
         "team": team,
         "team_box": _compute_team_box(games),
         "consistency": _compute_consistency(games),
+        "game_blocks": GameBlocks(games),
     }
 
 
@@ -430,6 +431,29 @@ def _box_blocks_by_game(games: pd.DataFrame) -> list[dict]:
             plus_minus=(pm[i], None, int(pd.notna(pm[i]))) if pm is not None else (None, None, 0),
         ))
     return out
+
+
+def game_block_columns(games: pd.DataFrame) -> list[str]:
+    """The columns of `games` that _box_blocks_by_game reads -- a slim copy
+    of these is all a game's own block needs."""
+    return [c for c in (*_box._COLS, "SEASON", "WL", "PLUS_MINUS") if c in games.columns]
+
+
+class GameBlocks:
+    """Each game of a span on its own -- _box_blocks_by_game -- for a
+    custom formula's games(...) count (formulas.game_rows_for_formula).
+    Built on first use, since most tables never count games; keeps a slim
+    copy of just the box score columns until then."""
+
+    def __init__(self, games: pd.DataFrame):
+        self._games = games[game_block_columns(games)].reset_index(drop=True)
+        self._blocks: list[dict] | None = None
+
+    def __iter__(self):
+        if self._blocks is None:
+            self._blocks = _box_blocks_by_game(self._games)
+            self._games = None
+        return iter(self._blocks)
 
 
 def _box_block_from(b: dict, gp: int, wins, losses, plus_minus: tuple) -> dict:

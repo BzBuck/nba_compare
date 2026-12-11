@@ -249,6 +249,13 @@ _unfiled = set(STAT_DEFS) ^ set(STAT_FAMILY)
 if _unfiled:
     raise ValueError(f"STAT_FAMILY and STAT_DEFS disagree on: {sorted(_unfiled)}")
 
+# The stats a single game has a value for -- what a games(...) condition in
+# a formula can read (formulas.py): the box score, valued off each game's
+# own block. +/- Std Dev is a spread across games, so one game has none.
+PER_GAME_LABELS = frozenset(
+    label for label, family in STAT_FAMILY.items() if family == "box" and label != "+/- Std Dev"
+)
+
 # Shown by default; advanced/team/consistency rows are opt-in since they
 # answer a different question than raw production and would clutter the
 # default view.

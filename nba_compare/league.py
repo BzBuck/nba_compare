@@ -57,10 +57,10 @@ from .data import NBADataStore
 from .compare import (
     _box_block, _box_blocks_by_game, _compute_usage, _compute_per_100, _compute_team_context, _compute_team_box,
     _compute_consistency, _relative_shooting, _league_averages, _regular_season_seed, bio_blocks,
-    _bio_blocks_by_game,
+    _bio_blocks_by_game, game_block_columns,
 )
 from .filters import GameFilter, apply_filter, player_seasons_passing
-from .formulas import referenced_labels, safe_eval
+from .formulas import referenced_labels, safe_eval, uses_games, game_rows_for_formula
 from .models import PlayerSpan, season_str
 from .table import STAT_DEFS, STAT_FAMILY, value_sample
 from .win_shares import compute_win_shares
@@ -89,6 +89,7 @@ FAMILY_COST_MS: dict[str, tuple[float, float]] = {
     "depth":             (0.40, 2.80),
     "awards":            (0.55, 0.00),
     "bio":               (0.20, 0.00),
+    "game_log":          (0.00, 1.05),
 }
 
 # Shown in the stat picker and the slow-table warning.
@@ -107,6 +108,7 @@ FAMILY_NAMES = {
     "depth": "playoff series",
     "awards": "awards",
     "bio": "age, size & position",
+    "game_log": "game counts",
 }
 
 # A family costing at least this per row is marked slow in the stat picker:
@@ -628,6 +630,23 @@ def _bio_part(key, g, rows):
     return {"bio": rows.shared["bio"].get(key)}
 
 
+def _game_log_part(key, g, rows):
+    # Each game's own box score block, for a formula's games(...) count
+    # (formulas.game_rows_for_formula) -- every row's games in one pass on
+    # first use, since building them one row at a time would cost a
+    # DataFrame per row.
+    if "game_blocks" not in rows.shared:
+        frames = list(rows.groups.values())
+        blocks = (_box_blocks_by_game(pd.concat([f[game_block_columns(f)] for f in frames], ignore_index=True))
+                  if frames else [])
+        by_row, start = {}, 0
+        for row_key, frame in rows.groups.items():
+            by_row[row_key] = blocks[start:start + len(frame)]
+            start += len(frame)
+        rows.shared["game_blocks"] = by_row
+    return {"game_blocks": rows.shared["game_blocks"].get(key)}
+
+
 def _per_100_part(key, g, rows):
     possessions = _compute_per_100(g)
     return {"per_100": possessions["per_100"] if possessions else None, "possessions": possessions}
@@ -652,8 +671,10 @@ FAMILIES: dict[str, Callable[[tuple, pd.DataFrame, LeagueRows], dict]] = {
     # The row's seasons' awards, in a playoff table too -- see awards.py.
     "awards": lambda key, g, rows: {"awards": award_block(rows.store, (int(key[0]),), g)},
     "bio": _bio_part,
+    "game_log": _game_log_part,
 }
-assert set(FAMILIES) == set(FAMILY_COST_MS) == set(FAMILY_NAMES) == set(STAT_FAMILY.values())
+# game_log is the one family no built-in reads: only a formula's games(...).
+assert set(FAMILIES) == set(FAMILY_COST_MS) == set(FAMILY_NAMES) == set(STAT_FAMILY.values()) | {"game_log"}
 
 
 def family_applies(family: str, query: LeagueQuery) -> bool:
@@ -696,6 +717,8 @@ def families_for(labels: list[str], formulas: dict[str, str]) -> set[str]:
             needed.add(STAT_FAMILY[label])
         elif label in formulas:
             needed |= {STAT_FAMILY[ref] for ref in referenced_labels(formulas[label], STAT_DEFS)}
+            if uses_games(formulas[label]):
+                needed.add("game_log")
     return needed
 
 
@@ -793,7 +816,8 @@ def _row_evaluator(labels: list[str], formulas: dict[str, str], query: LeagueQue
         row = {l: variables[l] for l in builtin}
         for label in formula_labels:
             try:
-                row[label] = safe_eval(formulas[label], {r: variables[r] for r in refs[label]})
+                row[label] = safe_eval(formulas[label], {r: variables[r] for r in refs[label]},
+                                       game_rows_for_formula(block, STAT_DEFS))
             except Exception:
                 row[label] = None
         return row
