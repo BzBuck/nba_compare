@@ -160,7 +160,7 @@ for _label, _key in _TEAM_BOX_KEYS.items():
     )
 
 # League averages (compare._league_averages): the average team's box score
-# per game and pace, over the same seasons as the span and weighted by its
+# per game, pace and ratings, over the same seasons as the span and weighted by its
 # games in each. Context for formulas -- Team Pace / Lg Pace, a PER-style
 # league adjustment -- rather than something one span does better than
 # another, so these rows are never highlighted -- nor is any other "Lg "
@@ -170,6 +170,10 @@ _LEAGUE_KEYS = {"Lg MIN/G": "TEAM_MIN"}
 for _stat in TEAM_BOX_STATS:
     _LEAGUE_KEYS[f"Lg {_BOX_LABELS[_stat]}/G"] = f"TEAM_{_stat}"
 _LEAGUE_KEYS["Lg Pace"] = "PACE"
+# Equal to each other over a whole league (see compare._league_season_box);
+# both exist so Team ORtg - Lg ORtg and Team DRtg - Lg DRtg read as written.
+_LEAGUE_KEYS["Lg ORtg"] = "ORTG"
+_LEAGUE_KEYS["Lg DRtg"] = "DRTG"
 for _label, _key in _LEAGUE_KEYS.items():
     STAT_DEFS[_label] = (
         lambda b, key=_key: (b.get("league") or {}).get(key),

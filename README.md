@@ -379,10 +379,15 @@ rebuilt from player logs gets its own rebuilt-data footnote.
 
 **League averages** — Lg MIN/G, Lg PTS/G, Lg TRB/G, Lg ORB/G, Lg DRB/G,
 Lg AST/G, Lg STL/G, Lg BLK/G, Lg TOV/G, Lg PF/G, Lg FGM/G, Lg FGA/G,
-Lg 3PM/G, Lg 3PA/G, Lg FTM/G, Lg FTA/G, Lg Pace. The average team's box
-score per game (and pace, figured the same way as Team Pace) over the whole
+Lg 3PM/G, Lg 3PA/G, Lg FTM/G, Lg FTA/G, Lg Pace, Lg ORtg, Lg DRtg. The
+average team's box score per game (and pace and ratings, figured the same way
+as Team Pace and Team ORtg/DRtg) over the whole
 league for the span's seasons, weighted by the span's games in each season —
 the same weighting as relative shooting, and never narrowed by a game filter.
+Lg ORtg and Lg DRtg are always equal — across a whole league every point
+scored is a point allowed — but both names exist so `Team ORtg - Lg ORtg` and
+`Lg DRtg - Team DRtg` read as written. Like the team ratings, they're blank
+before 1977-78 (no turnovers recorded) and rest on rebuilt lines through 1984.
 Mainly raw material for formulas (`Team Pace / Lg Pace`, league shooting as
 `Lg FGM/G / Lg FGA/G`, PER-style league adjustments), so these rows — and
 any formula row whose label starts with `Lg ` — are never highlighted

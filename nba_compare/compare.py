@@ -534,11 +534,15 @@ def _relative_shooting(store: NBADataStore, games: pd.DataFrame, shooting: dict,
 def _league_season_box(store: NBADataStore, season: int, season_type: str) -> dict | None:
     """
     The average team's box score per game for one whole season of the
-    league ({"TEAM_PTS": ..., "TEAM_MIN": ...}), plus "PACE" -- the same
-    numbers as a span's Team rows and Team Pace, figured the same way
-    (_compute_team_box/_compute_team_context) but over every team game of
-    that season. The average opponent line is the same thing again, so
-    only the TEAM_ side is kept. "estimated" is per key, as in team_box.
+    league ({"TEAM_PTS": ..., "TEAM_MIN": ...}), plus "PACE", "ORTG" and
+    "DRTG" -- the same numbers as a span's Team rows, Team Pace and Team
+    ORtg/DRtg, figured the same way (_compute_team_box/
+    _compute_team_context) but over every team game of that season. The
+    average opponent line is the same thing again, so only the TEAM_ side
+    is kept -- and league ORtg and DRtg come out equal (every point scored
+    is one allowed, over the same possessions), kept as two names so a
+    formula can set Team DRtg against Lg DRtg. "estimated" is per key, as
+    in team_box.
     """
     games = store.team_games_with_opponents(season, season_type)
     if games.empty:
@@ -547,10 +551,11 @@ def _league_season_box(store: NBADataStore, season: int, season_type: str) -> di
     context = _compute_team_context(games, store.game_minutes)
     keys = ["TEAM_MIN"] + [f"TEAM_{c}" for c in TEAM_BOX_STATS]
     result = {k: box[k] for k in keys}
-    result["PACE"] = context["team_pace"] if context else None
+    for key, source in (("PACE", "team_pace"), ("ORTG", "team_ortg"), ("DRTG", "team_drtg")):
+        result[key] = context[source] if context else None
     result["estimated"] = {
         **{k: box["estimated"][k] for k in keys},
-        "PACE": bool(context and context["estimated"]),
+        **dict.fromkeys(("PACE", "ORTG", "DRTG"), bool(context and context["estimated"])),
     }
     return result
 
@@ -562,7 +567,8 @@ def _league_averages(store: NBADataStore, games: pd.DataFrame, season_type: str)
     weighting as _relative_shooting, so a span (or a duo, or a filtered
     span) is set against the league it actually played in. Always the
     whole league's season, never filtered: "league average" means the
-    league. Raw material for formulas like Team Pace / Lg Pace, or a
+    league. Raw material for formulas like Team Pace / Lg Pace,
+    Team ORtg - Lg ORtg, or a
     PER-style league adjustment. A season missing a value is skipped for
     that key rather than counted as zero.
     """
